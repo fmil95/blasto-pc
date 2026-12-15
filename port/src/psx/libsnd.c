@@ -2,12 +2,17 @@
  * libsnd.c: native libsnd over the voice interface (spu.h).
  *
  * VAB banks: the header is parsed when opened and the samples are copied
- * into sound RAM; SsVoKeyOn picks the program's tones for the note,
+ * into sound RAM. SsVoKeyOn picks the program's tones for the note,
  * allocates voices and keys them on.
  *
- * Sequences (SEQ/SEP): opening, volume and state calls are accepted and
- * tracked, but the MIDI sequencer itself is not written yet, so music is
- * silent and a playing sequence never reaches its end.
+ * Sequences: SEQ (one sequence) and SEP (several) files are MIDI-like
+ * event streams with running status. The sequencer advances them in real
+ * time at each vertical blank: notes, program changes, volume (CC 7), pan
+ * (CC 10), pitch bend, tempo, and the libsnd marker (NRPN 99 = 40, then
+ * CC 98 = data), which calls the game's mark callback.
+ *
+ * Volumes follow libsnd: bank, program and tone volumes and pans combine
+ * with the note's volume into a raw SPU volume (at most 0x1555).
  */
 #include <math.h>
 #include <string.h>
@@ -18,8 +23,8 @@
 
 /* ---- VAB banks ----------------------------------------------------------- */
 
-#define MAX_VABS  16
-#define MAX_VAGS  256
+#define MAX_VABS 16
+#define MAX_VAGS 256
 
 typedef struct
 {
@@ -28,19 +33,17 @@ typedef struct
     ProgAtr progs[128];
     VagAtr tones[128][16]; /* by program number */
     uint32_t vag_addr[MAX_VAGS];
-    uint32_t vag_size[MAX_VAGS];
-    uint32_t base;          /* sound RAM address of the body */
+    uint32_t base;         /* sound RAM address of the body */
     uint32_t body_size;
-    uint32_t body_done;     /* bytes transferred so far */
+    uint32_t body_done;    /* bytes transferred so far */
 } Vab;
 
 static Vab vabs[MAX_VABS];
-static short last_transfer = -1;
 
 static short open_head(unsigned char *addr, short vabid, uint32_t sbaddr, int sticky)
 {
     Vab *v;
-    const uint8_t *p = addr;
+    uint8_t *p = addr;
     const uint16_t *vag_table;
     int prog, block, i;
 
@@ -62,7 +65,9 @@ static short open_head(unsigned char *addr, short vabid, uint32_t sbaddr, int st
         return -1;
     }
     memcpy(v->progs, p + 0x20, sizeof(v->progs));
-    /* the tone blocks belong, in order, to the programs that have tones */
+    /* the tone blocks belong, in order, to the programs that have tones;
+     * like libsnd, record each program's block in its ProgAtr (the game
+     * reads it back from the header) */
     block = 0;
     for (prog = 0; prog < 128 && block < v->hdr.ps; prog++)
     {
@@ -71,15 +76,15 @@ static short open_head(unsigned char *addr, short vabid, uint32_t sbaddr, int st
             continue;
         }
         memcpy(v->tones[prog], p + 0x820 + block * 16 * 32, 16 * 32);
+        *(uint32_t *)(p + 0x20 + prog * 16 + 8) = block;
         block++;
     }
     vag_table = (const uint16_t *)(p + 0x820 + v->hdr.ps * 16 * 32);
     v->body_size = 0;
     for (i = 1; i <= v->hdr.vs && i < MAX_VAGS; i++)
     {
-        v->vag_size[i] = (uint32_t)vag_table[i] << 3;
         v->vag_addr[i] = v->body_size; /* relative until the base is known */
-        v->body_size += v->vag_size[i];
+        v->body_size += (uint32_t)vag_table[i] << 3;
     }
     v->base = sticky ? sbaddr : spu_alloc(v->body_size);
     if (!sticky && v->base == 0 && v->body_size != 0)
@@ -115,7 +120,6 @@ short SsVabTransBody(unsigned char *addr, short vabid)
     v = &vabs[vabid];
     spu_upload(v->base, addr, v->body_size);
     v->body_done = v->body_size;
-    last_transfer = vabid;
     return vabid;
 }
 
@@ -137,7 +141,6 @@ short SsVabTransBodyPartly(unsigned char *addr, unsigned long bufsize, short vab
     }
     spu_upload(v->base + v->body_done, addr, n);
     v->body_done += n;
-    last_transfer = vabid;
     return v->body_done >= v->body_size ? vabid : -2;
 }
 
@@ -150,58 +153,87 @@ void SsVabClose(short vabid)
 {
     if (vabid >= 0 && vabid < MAX_VABS && vabs[vabid].used)
     {
-        /* sticky banks own no allocation; spu_free ignores unknown addresses */
-        spu_free(vabs[vabid].base);
+        spu_free(vabs[vabid].base); /* ignored for sticky banks */
         vabs[vabid].used = 0;
     }
 }
 
+/* ---- volumes and pitch ------------------------------------------------------- */
+
+static int pan_scale(int pan, int32_t *l, int32_t *r)
+{
+    if (pan <= 64)
+    {
+        *r = *r * pan / 64;
+    }
+    else
+    {
+        *l = *l * (127 - pan) / 64;
+    }
+    return 0;
+}
+
+/* Raw SPU volume of a tone played at volume `v` (0..127) and pan `pan`. */
+static void tone_volume(const Vab *vab, int prog, const VagAtr *t, int v, int pan, int32_t *lp, int32_t *rp)
+{
+    int32_t mix = vab->hdr.mvol * 43;
+    int32_t l, r;
+
+    mix = mix * vab->progs[prog].mvol / 127;
+    mix = mix * t->vol / 127;
+    mix = mix * v / 127;
+    l = r = mix;
+    pan_scale(vab->hdr.pan, &l, &r);
+    pan_scale(vab->progs[prog].mpan, &l, &r);
+    pan_scale(t->pan, &l, &r);
+    pan_scale(pan, &l, &r);
+    *lp = l;
+    *rp = r;
+}
+
+/* SsVoKeyOn's left/right volumes as a volume and a pan, as libsnd does. */
+static void lr_to_volpan(int vl, int vr, int *vol, int *pan)
+{
+    if (vr < vl)
+    {
+        *vol = vl;
+        *pan = (vr << 6) / (vl ? vl : 1);
+    }
+    else
+    {
+        *vol = vr;
+        *pan = 127 - vl * 63 / (vr ? vr : 1);
+    }
+}
+
+static uint16_t tone_pitch(const VagAtr *t, int note, int fine, int bend_cents)
+{
+    double semis = (note - t->center) + (fine - t->shift) / 128.0 + bend_cents / 100.0;
+    double pitch = 4096.0 * pow(2.0, semis / 12.0);
+
+    return (uint16_t)(pitch > 0x3FFF ? 0x3FFF : pitch);
+}
+
 /* ---- voices ------------------------------------------------------------------- */
+
+#define OWNER_NONE  -2
+#define OWNER_VOKEY -1 /* SsVoKeyOn; else a sequence: access * 32 + seq */
 
 typedef struct
 {
+    int owner;
+    int channel;
     int vab, prog, tone;
     int note, fine;
+    int32_t base_l, base_r; /* before the sequence volume */
 } VoiceUse;
 
 static VoiceUse voice_use[SPU_VOICES];
 static int voice_age[SPU_VOICES], age_clock;
-static int16_t mvol_l = 127, mvol_r = 127;
-
-static uint16_t note_pitch(const VagAtr *t, int note, int fine)
-{
-    double semis = (note - t->center) + (fine - t->shift) / 128.0;
-    double pitch = 4096.0 * pow(2.0, semis / 12.0);
-
-    if (pitch > 0x3FFF)
-    {
-        pitch = 0x3FFF;
-    }
-    return (uint16_t)pitch;
-}
-
-static void voice_volume(int voice, const Vab *v, const ProgAtr *p, const VagAtr *t, int vl, int vr)
-{
-    /* volume products are 7-bit fractions; pan 64 is centre */
-    long base = (long)v->hdr.mvol * p->mvol * t->vol;
-    long l = base * vl / (127L * 127 * 127) * 0x3FFF / 127;
-    long r = base * vr / (127L * 127 * 127) * 0x3FFF / 127;
-    int pan = t->pan;
-
-    if (pan < 64)
-    {
-        r = r * pan / 64;
-    }
-    else if (pan > 64)
-    {
-        l = l * (127 - pan) / 63;
-    }
-    spu_voice_set_volume(voice, (int16_t)l, (int16_t)r);
-}
 
 static int alloc_voice(void)
 {
-    int i, best = 0;
+    int i, best = -1;
 
     for (i = 0; i < SPU_VOICES; i++)
     {
@@ -209,26 +241,39 @@ static int alloc_voice(void)
         {
             return i;
         }
-        if (voice_age[i] < voice_age[best])
+    }
+    /* steal the oldest releasing voice, else the oldest */
+    for (i = 0; i < SPU_VOICES; i++)
+    {
+        if (spu_voice_releasing(i) && (best < 0 || voice_age[i] < voice_age[best]))
         {
             best = i;
+        }
+    }
+    if (best < 0)
+    {
+        best = 0;
+        for (i = 1; i < SPU_VOICES; i++)
+        {
+            if (voice_age[i] < voice_age[best])
+            {
+                best = i;
+            }
         }
     }
     spu_voice_key_off(best);
     return best;
 }
 
-/* vab_pro: VAB id << 8 | program; pitch: note << 8 | fine. Returns the
- * voices used, as a bit mask. */
-long SsVoKeyOn(long vab_pro, long pitch, unsigned short volL, unsigned short volR)
+/* Keys on every tone of the program that covers `note`; returns the voices. */
+static long key_on(int owner, int channel, int vabid, int prog, int note, int fine, int vol, int pan, int bend,
+                   int seq_l, int seq_r)
 {
-    int vabid = (vab_pro >> 8) & 0xFF, prog = vab_pro & 0x7F;
-    int note = (pitch >> 8) & 0x7F, fine = pitch & 0xFF;
     Vab *v;
     long mask = 0;
     int t;
 
-    if (vabid >= MAX_VABS || !vabs[vabid].used)
+    if (vabid < 0 || vabid >= MAX_VABS || !vabs[vabid].used || prog < 0 || prog > 127)
     {
         return 0;
     }
@@ -236,6 +281,7 @@ long SsVoKeyOn(long vab_pro, long pitch, unsigned short volL, unsigned short vol
     for (t = 0; t < v->progs[prog].tones && t < 16; t++)
     {
         const VagAtr *tone = &v->tones[prog][t];
+        int32_t l, r;
         int voice;
 
         if (note < tone->min || note > tone->max || tone->vag <= 0 || tone->vag >= MAX_VAGS)
@@ -243,21 +289,37 @@ long SsVoKeyOn(long vab_pro, long pitch, unsigned short volL, unsigned short vol
             continue;
         }
         voice = alloc_voice();
+        tone_volume(v, prog, tone, vol, pan, &l, &r);
+        voice_use[voice].owner = owner;
+        voice_use[voice].channel = channel;
         voice_use[voice].vab = vabid;
         voice_use[voice].prog = prog;
         voice_use[voice].tone = t;
         voice_use[voice].note = note;
         voice_use[voice].fine = fine;
+        voice_use[voice].base_l = l;
+        voice_use[voice].base_r = r;
         voice_age[voice] = ++age_clock;
         spu_voice_set_start(voice, v->vag_addr[tone->vag]);
-        spu_voice_set_pitch(voice, note_pitch(tone, note, fine));
+        spu_voice_set_pitch(voice, tone_pitch(tone, note, fine, bend));
         spu_voice_set_adsr(voice, tone->adsr1, tone->adsr2);
         spu_voice_set_reverb(voice, (tone->mode & 4) != 0);
-        voice_volume(voice, v, &v->progs[prog], tone, volL, volR);
+        spu_voice_set_volume(voice, (int16_t)(l * seq_l / 127), (int16_t)(r * seq_r / 127));
         spu_voice_key_on(voice);
         mask |= 1L << voice;
     }
     return mask;
+}
+
+/* vab_pro: VAB id << 8 | program; pitch: note << 8 | fine. Returns the
+ * voices used, as a bit mask. */
+long SsVoKeyOn(long vab_pro, long pitch, unsigned short volL, unsigned short volR)
+{
+    int vol, pan;
+
+    lr_to_volpan(volL, volR, &vol, &pan);
+    return key_on(OWNER_VOKEY, 0, (vab_pro >> 8) & 0xFF, vab_pro & 0x7F, (pitch >> 8) & 0x7F, pitch & 0xFF, vol, pan,
+                  0, 127, 127);
 }
 
 long SsVoKeyOff(long vab_pro, long pitch)
@@ -268,10 +330,11 @@ long SsVoKeyOff(long vab_pro, long pitch)
 
     for (i = 0; i < SPU_VOICES; i++)
     {
-        if (spu_voice_active(i) && voice_use[i].vab == vabid && voice_use[i].prog == prog &&
-            voice_use[i].note == note)
+        VoiceUse *u = &voice_use[i];
+        if (u->owner == OWNER_VOKEY && u->vab == vabid && u->prog == prog && u->note == note)
         {
             spu_voice_key_off(i);
+            u->owner = OWNER_NONE;
         }
     }
     return 0;
@@ -284,34 +347,34 @@ void SsUtAllKeyOff(short mode)
     for (i = 0; i < SPU_VOICES; i++)
     {
         spu_voice_key_off(i);
+        voice_use[i].owner = OWNER_NONE;
     }
 }
 
 short SsUtChangePitch(short voice, short vabId, short prog, short old_note, short old_fine, short new_note,
                       short new_fine)
 {
-    Vab *v;
     const VagAtr *tone;
 
     if (voice < 0 || voice >= SPU_VOICES || vabId < 0 || vabId >= MAX_VABS || !vabs[vabId].used)
     {
         return -1;
     }
-    v = &vabs[vabId];
-    tone = &v->tones[prog & 0x7F][voice_use[voice].tone];
+    tone = &vabs[vabId].tones[prog & 0x7F][voice_use[voice].tone];
     voice_use[voice].note = new_note;
     voice_use[voice].fine = new_fine;
-    spu_voice_set_pitch(voice, note_pitch(tone, new_note, new_fine));
+    spu_voice_set_pitch(voice, tone_pitch(tone, new_note, new_fine, 0));
     return 0;
 }
 
+/* Raw SPU volumes, as the game computes them. */
 short SsUtSetDetVVol(short voice, short detvoll, short detvolr)
 {
     if (voice < 0 || voice >= SPU_VOICES)
     {
         return -1;
     }
-    spu_voice_set_volume(voice, (int16_t)(detvoll * 0x3FFF / 127), (int16_t)(detvolr * 0x3FFF / 127));
+    spu_voice_set_volume(voice, detvoll, detvolr);
     return 0;
 }
 
@@ -319,11 +382,27 @@ short SsUtSetDetVVol(short voice, short detvoll, short detvolr)
 
 static int reverb_type;
 static int16_t reverb_l, reverb_r;
+static int tick_rate = 60;
+static int cd_mix = 1;
+static int16_t cd_l = 127, cd_r = 127;
+
+static void update_cd_volume(void)
+{
+    spu_set_cd_mute(!cd_mix);
+    spu_set_cd_volume((int16_t)(cd_l * 0x7FFF / 127), (int16_t)(cd_r * 0x7FFF / 127));
+}
 
 void SsInit(void)
 {
+    int i;
+
     spu_init();
     memset(vabs, 0, sizeof(vabs));
+    for (i = 0; i < SPU_VOICES; i++)
+    {
+        voice_use[i].owner = OWNER_NONE;
+    }
+    update_cd_volume();
 }
 
 void SsQuit(void)
@@ -349,6 +428,8 @@ void SsSetTableSize(char *table, short s_max, short t_max)
 
 void SsSetTickMode(long tick_mode)
 {
+    static const int rates[] = {60, 60, 240, 120, 50, 60};
+    tick_rate = rates[(tick_mode & 0xFFF) < 6 ? (tick_mode & 0xFFF) : 0];
 }
 
 void SsSetMono(void)
@@ -361,17 +442,27 @@ void SsSetStereo(void)
 
 void SsSetMVol(short voll, short volr)
 {
-    mvol_l = voll;
-    mvol_r = volr;
     spu_set_master_volume((int16_t)(voll * 0x3FFF / 127), (int16_t)(volr * 0x3FFF / 127));
 }
 
+/* Serial input A is the CD. attr SS_MIX: mixed in or not. */
 void SsSetSerialAttr(char s_num, char attr, char mode)
 {
+    if (s_num == SS_SERIAL_A && attr == SS_MIX)
+    {
+        cd_mix = mode == SS_SON;
+        update_cd_volume();
+    }
 }
 
 void SsSetSerialVol(char s_num, short voll, short volr)
 {
+    if (s_num == SS_SERIAL_A)
+    {
+        cd_l = voll;
+        cd_r = volr;
+        update_cd_volume();
+    }
 }
 
 void SsSeqCalledTbyT(void)
@@ -400,133 +491,558 @@ void SsUtSetReverbDepth(short ldepth, short rdepth)
     reverb_r = rdepth;
 }
 
-/* ---- sequences ------------------------------------------------------------------- */
+/* ---- sequencer ------------------------------------------------------------------- */
 
-#define MAX_SEQS 8
+#define MAX_ACCESS 16
+#define MAX_TRACKS 32
+
+typedef struct
+{
+    const uint8_t *data;  /* first event */
+    const uint8_t *pos;
+    int resolution;       /* ticks per quarter note */
+    uint32_t tempo0, tempo; /* microseconds per quarter note */
+    double wait;          /* ticks until the next event */
+    int running;
+    int playing, paused, ended;
+    int loops;            /* plays left; 0 = forever */
+    int program[16], volume[16], pan[16], bend[16];
+    int nrpn;
+    long muted;
+    int vol_l, vol_r;     /* 0..127 */
+    double cresc_step, cresc_left, cresc_vol;
+    SsMarkCallbackProc mark;
+    unsigned starts;      /* counts SsSepPlay calls */
+} Track;
 
 typedef struct
 {
     int used;
-    int sep;
-    int playing[16];
-    SsMarkCallbackProc mark[16];
-} Seq;
+    int vab;
+    int ntracks;
+    Track tracks[MAX_TRACKS];
+} Access;
 
-static Seq seqs[MAX_SEQS];
+static Access access_table[MAX_ACCESS];
 
-static short open_seq(int sep)
+static Track *track(short n, short s)
+{
+    if (n < 0 || n >= MAX_ACCESS || !access_table[n].used || s < 0 || s >= access_table[n].ntracks)
+    {
+        return NULL;
+    }
+    return &access_table[n].tracks[s];
+}
+
+static uint32_t vlq(const uint8_t **p)
+{
+    uint32_t v = 0;
+    uint8_t c;
+
+    do
+    {
+        c = *(*p)++;
+        v = (v << 7) | (c & 0x7F);
+    } while (c & 0x80);
+    return v;
+}
+
+static void track_init(Track *t, const uint8_t *data, int resolution, uint32_t tempo)
+{
+    memset(t, 0, sizeof(*t));
+    t->data = data;
+    t->resolution = resolution ? resolution : 480;
+    t->tempo0 = tempo ? tempo : 500000;
+    t->vol_l = t->vol_r = 127;
+}
+
+static void track_rewind(Track *t)
+{
+    int c;
+
+    t->pos = t->data;
+    t->tempo = t->tempo0;
+    t->running = 0;
+    t->nrpn = -1;
+    for (c = 0; c < 16; c++)
+    {
+        t->program[c] = c;
+        t->volume[c] = 127;
+        t->pan[c] = 64;
+        t->bend[c] = 0;
+    }
+    t->wait = vlq(&t->pos);
+}
+
+static void track_voices_off(int owner, int channel)
+{
+    int i;
+
+    for (i = 0; i < SPU_VOICES; i++)
+    {
+        if (voice_use[i].owner == owner && (channel < 0 || voice_use[i].channel == channel))
+        {
+            spu_voice_key_off(i);
+            voice_use[i].owner = OWNER_NONE;
+        }
+    }
+}
+
+static void track_apply_volume(int owner, const Track *t)
+{
+    int i;
+
+    for (i = 0; i < SPU_VOICES; i++)
+    {
+        if (voice_use[i].owner == owner && !spu_voice_releasing(i))
+        {
+            spu_voice_set_volume(i, (int16_t)(voice_use[i].base_l * t->vol_l / 127),
+                                 (int16_t)(voice_use[i].base_r * t->vol_r / 127));
+        }
+    }
+}
+
+static int bend_cents(const Track *t, int vab, int channel, int tone_prog, int tone_index)
+{
+    const VagAtr *tone = &vabs[vab].tones[tone_prog][tone_index];
+    int b = t->bend[channel];
+
+    return b * 100 * (b >= 0 ? tone->pbmax : tone->pbmin) / 8192;
+}
+
+/* Runs one event; returns 0 at the end of the track. */
+static int track_event(short n, short s, Track *t, int owner, int vab)
+{
+    uint8_t status = *t->pos;
+    int c, a, b, i;
+
+    if (status & 0x80)
+    {
+        t->pos++;
+        if (status < 0xF0)
+        {
+            t->running = status;
+        }
+    }
+    else
+    {
+        status = (uint8_t)t->running;
+    }
+    c = status & 0x0F;
+    switch (status & 0xF0)
+    {
+        case 0x80:
+        case 0x90:
+            a = *t->pos++;
+            b = *t->pos++;
+            if ((status & 0xF0) == 0x90 && b != 0)
+            {
+                if (!(t->muted & (1L << c)))
+                {
+                    key_on(owner, c, vab, t->program[c], a, 0, b * t->volume[c] / 127, t->pan[c], 0, t->vol_l,
+                           t->vol_r);
+                    /* the bend in effect applies to the new note too */
+                    if (t->bend[c] != 0)
+                    {
+                        for (i = 0; i < SPU_VOICES; i++)
+                        {
+                            VoiceUse *u = &voice_use[i];
+                            if (u->owner == owner && u->channel == c && u->note == a)
+                            {
+                                spu_voice_set_pitch(
+                                    i, tone_pitch(&vabs[vab].tones[u->prog][u->tone], a, 0,
+                                                  bend_cents(t, vab, c, u->prog, u->tone)));
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                for (i = 0; i < SPU_VOICES; i++)
+                {
+                    if (voice_use[i].owner == owner && voice_use[i].channel == c && voice_use[i].note == a)
+                    {
+                        spu_voice_key_off(i);
+                        voice_use[i].owner = OWNER_NONE;
+                    }
+                }
+            }
+            break;
+        case 0xA0:
+            t->pos += 2;
+            break;
+        case 0xB0:
+            a = *t->pos++;
+            b = *t->pos++;
+            switch (a)
+            {
+                case 7:
+                    t->volume[c] = b;
+                    break;
+                case 10:
+                    t->pan[c] = b;
+                    break;
+                case 99: /* NRPN MSB */
+                    t->nrpn = b;
+                    break;
+                case 98: /* NRPN LSB: with 40, the marker */
+                    if (t->nrpn == 40 && t->mark != NULL)
+                    {
+                        t->nrpn = -1;
+                        t->mark(n, s, (short)b);
+                    }
+                    break;
+            }
+            break;
+        case 0xC0:
+            t->program[c] = *t->pos++;
+            break;
+        case 0xD0:
+            t->pos++;
+            break;
+        case 0xE0:
+            a = *t->pos++;
+            b = *t->pos++;
+            t->bend[c] = ((b << 7) | a) - 0x2000;
+            for (i = 0; i < SPU_VOICES; i++)
+            {
+                VoiceUse *u = &voice_use[i];
+                if (u->owner == owner && u->channel == c)
+                {
+                    spu_voice_set_pitch(i, tone_pitch(&vabs[vab].tones[u->prog][u->tone], u->note, u->fine,
+                                                      bend_cents(t, vab, c, u->prog, u->tone)));
+                }
+            }
+            break;
+        case 0xF0:
+            if (status == 0xFF)
+            {
+                int type = *t->pos++;
+                int len = *t->pos++;
+                if (type == 0x2F)
+                {
+                    return 0;
+                }
+                if (type == 0x51 && len == 3)
+                {
+                    t->tempo = (t->pos[0] << 16) | (t->pos[1] << 8) | t->pos[2];
+                }
+                t->pos += len;
+            }
+            else
+            {
+                /* sysex: skip to its end */
+                while (*t->pos++ != 0xF7)
+                {
+                }
+            }
+            break;
+    }
+    return 1;
+}
+
+static void track_advance(short n, short s, double seconds)
+{
+    Access *acc = &access_table[n];
+    Track *t = &acc->tracks[s];
+    int owner = n * MAX_TRACKS + s;
+    int guard = 0;
+    unsigned starts = t->starts;
+
+    if (t->cresc_left > 0)
+    {
+        double step = seconds < t->cresc_left ? seconds : t->cresc_left;
+        t->cresc_vol += t->cresc_step * step;
+        t->cresc_left -= step;
+        t->vol_l = t->vol_r = (int)(t->cresc_vol < 0 ? 0 : t->cresc_vol > 127 ? 127 : t->cresc_vol);
+        track_apply_volume(owner, t);
+    }
+    if (!t->playing || t->paused || t->ended)
+    {
+        return;
+    }
+    t->wait -= seconds * t->resolution * 1000000.0 / t->tempo;
+    while (t->wait <= 0 && t->playing && !t->paused && !t->ended && guard++ < 10000)
+    {
+        if (!track_event(n, s, t, owner, acc->vab))
+        {
+            /* end of the track */
+            if (t->loops == 0 || --t->loops > 0)
+            {
+                double carry = t->wait;
+                track_rewind(t);
+                t->wait += carry;
+            }
+            else
+            {
+                t->ended = 1;
+                t->playing = 0;
+            }
+            continue;
+        }
+        if (!t->playing || t->paused || t->ended || t->starts != starts)
+        {
+            break; /* the mark callback stopped or restarted it */
+        }
+        t->wait += vlq(&t->pos);
+    }
+}
+
+/* Hardware thread, each vertical blank. */
+void psx_snd_vblank(void)
+{
+    short n, s;
+
+    for (n = 0; n < MAX_ACCESS; n++)
+    {
+        if (access_table[n].used)
+        {
+            for (s = 0; s < access_table[n].ntracks; s++)
+            {
+                track_advance(n, s, 1001.0 / 60000.0);
+            }
+        }
+    }
+}
+
+static short open_access(int vab)
 {
     short i;
 
-    for (i = 0; i < MAX_SEQS; i++)
+    for (i = 0; i < MAX_ACCESS; i++)
     {
-        if (!seqs[i].used)
+        if (!access_table[i].used)
         {
-            memset(&seqs[i], 0, sizeof(seqs[i]));
-            seqs[i].used = 1;
-            seqs[i].sep = sep;
+            memset(&access_table[i], 0, sizeof(access_table[i]));
+            access_table[i].used = 1;
+            access_table[i].vab = vab;
             return i;
         }
     }
     return -1;
 }
 
-static Seq *seq(short n)
+static uint32_t be(const uint8_t *p, int n)
 {
-    return n >= 0 && n < MAX_SEQS && seqs[n].used ? &seqs[n] : NULL;
+    uint32_t v = 0;
+
+    while (n-- > 0)
+    {
+        v = (v << 8) | *p++;
+    }
+    return v;
 }
 
+/* SEQ: "pQES", version (4), resolution (2), tempo (3), rhythm (2), events */
 short SsSeqOpen(unsigned long *addr, short vab_id)
 {
-    return open_seq(0);
+    const uint8_t *p = (const uint8_t *)addr;
+    short n = open_access(vab_id);
+
+    if (n < 0)
+    {
+        return -1;
+    }
+    access_table[n].ntracks = 1;
+    track_init(&access_table[n].tracks[0], p + 15, be(p + 8, 2), be(p + 10, 3));
+    return n;
 }
 
+/* SEP: "pQES", version (2), then per sequence: id (2), resolution (2),
+ * tempo (3), rhythm (2), size (4), events */
 short SsSepOpen(unsigned long *addr, short vab_id, short seq_num)
 {
-    return open_seq(1);
-}
+    const uint8_t *p = (const uint8_t *)addr + 6;
+    short n = open_access(vab_id);
+    int s;
 
-void SsSeqClose(short n)
-{
-    if (seq(n)) seqs[n].used = 0;
+    if (n < 0)
+    {
+        return -1;
+    }
+    if (seq_num > MAX_TRACKS)
+    {
+        seq_num = MAX_TRACKS;
+    }
+    access_table[n].ntracks = seq_num;
+    psx_log("snd: SEP %d opened, %d sequences, vab %d\n", n, seq_num, vab_id);
+    for (s = 0; s < seq_num; s++)
+    {
+        uint32_t size = be(p + 9, 4);
+        track_init(&access_table[n].tracks[s], p + 13, be(p + 2, 2), be(p + 4, 3));
+        p += 13 + size;
+    }
+    return n;
 }
 
 void SsSepClose(short n)
 {
-    SsSeqClose(n);
+    int s;
+
+    if (n < 0 || n >= MAX_ACCESS || !access_table[n].used)
+    {
+        return;
+    }
+    for (s = 0; s < access_table[n].ntracks; s++)
+    {
+        track_voices_off(n * MAX_TRACKS + s, -1);
+    }
+    access_table[n].used = 0;
 }
 
-void SsSeqPlay(short n, char play_mode, short l_count)
+void SsSeqClose(short n)
 {
-    if (seq(n)) seqs[n].playing[0] = 1;
-}
-
-void SsSeqPause(short n)
-{
-    if (seq(n)) seqs[n].playing[0] = 0;
-}
-
-void SsSeqReplay(short n)
-{
-    if (seq(n)) seqs[n].playing[0] = 1;
-}
-
-void SsSeqStop(short n)
-{
-    if (seq(n)) seqs[n].playing[0] = 0;
-}
-
-void SsSeqSetVol(short n, short voll, short volr)
-{
-}
-
-void SsSeqSetCrescendo(short n, short vol, long v_time)
-{
+    SsSepClose(n);
 }
 
 void SsSepPlay(short n, short s, char play_mode, short l_count)
 {
-    if (seq(n) && s >= 0 && s < 16) seqs[n].playing[s] = 1;
+    Track *t = track(n, s);
+
+    if (t == NULL)
+    {
+        return;
+    }
+    psx_log("snd: play %d/%d loops %d\n", n, s, l_count);
+    track_voices_off(n * MAX_TRACKS + s, -1);
+    track_rewind(t);
+    t->starts++;
+    t->loops = l_count;
+    t->ended = 0;
+    t->playing = 1;
+    t->paused = play_mode == SSPLAY_PAUSE;
 }
 
 void SsSepPause(short n, short s)
 {
-    if (seq(n) && s >= 0 && s < 16) seqs[n].playing[s] = 0;
+    Track *t = track(n, s);
+
+    if (t != NULL && t->playing)
+    {
+        t->paused = 1;
+        track_voices_off(n * MAX_TRACKS + s, -1);
+    }
 }
 
 void SsSepReplay(short n, short s)
 {
-    if (seq(n) && s >= 0 && s < 16) seqs[n].playing[s] = 1;
+    Track *t = track(n, s);
+
+    if (t != NULL)
+    {
+        t->paused = 0;
+    }
 }
 
 void SsSepStop(short n, short s)
 {
-    if (seq(n) && s >= 0 && s < 16) seqs[n].playing[s] = 0;
+    Track *t = track(n, s);
+
+    if (t != NULL)
+    {
+        t->playing = 0;
+        t->paused = 0;
+        track_voices_off(n * MAX_TRACKS + s, -1);
+    }
 }
 
 void SsSepSetVol(short n, short s, short voll, short volr)
 {
+    Track *t = track(n, s);
+
+    if (t != NULL)
+    {
+        t->vol_l = voll & 0x7F;
+        t->vol_r = volr & 0x7F;
+        t->cresc_left = 0;
+        track_apply_volume(n * MAX_TRACKS + s, t);
+    }
 }
 
+/* Changes the volume by `vol` over `v_time` sequencer ticks. */
 void SsSepSetCrescendo(short n, short s, short vol, long v_time)
 {
+    Track *t = track(n, s);
+
+    if (t == NULL)
+    {
+        return;
+    }
+    t->cresc_vol = (t->vol_l + t->vol_r) / 2.0;
+    if (v_time <= 0)
+    {
+        t->cresc_vol += vol;
+        t->cresc_left = 1e-9;
+        t->cresc_step = 0;
+        return;
+    }
+    t->cresc_left = (double)v_time / tick_rate;
+    t->cresc_step = vol / t->cresc_left;
 }
 
 short SsIsEos(short n, short s)
 {
-    return 0;
+    Track *t = track(n, s);
+
+    return t != NULL && t->playing && !t->ended;
 }
 
 void SsSetMarkCallback(short n, short s, SsMarkCallbackProc proc)
 {
-    if (seq(n) && s >= 0 && s < 16) seqs[n].mark[s] = proc;
+    Track *t = track(n, s);
+
+    if (t != NULL)
+    {
+        t->mark = proc;
+    }
 }
 
-void SsChannelMute(short sep_no, short seq_no, long channels)
+void SsChannelMute(short n, short s, long channels)
 {
+    Track *t = track(n, s);
+    int c;
+
+    if (t == NULL)
+    {
+        return;
+    }
+    t->muted = channels;
+    for (c = 0; c < 16; c++)
+    {
+        if (channels & (1L << c))
+        {
+            track_voices_off(n * MAX_TRACKS + s, c);
+        }
+    }
 }
 
-/* Hardware thread, each vertical blank: the sequencer tick goes here. */
-void psx_snd_vblank(void)
+void SsSeqPlay(short n, char play_mode, short l_count)
 {
+    SsSepPlay(n, 0, play_mode, l_count);
+}
+
+void SsSeqPause(short n)
+{
+    SsSepPause(n, 0);
+}
+
+void SsSeqReplay(short n)
+{
+    SsSepReplay(n, 0);
+}
+
+void SsSeqStop(short n)
+{
+    SsSepStop(n, 0);
+}
+
+void SsSeqSetVol(short n, short voll, short volr)
+{
+    SsSepSetVol(n, 0, voll, volr);
+}
+
+void SsSeqSetCrescendo(short n, short vol, long v_time)
+{
+    SsSepSetCrescendo(n, 0, vol, v_time);
 }

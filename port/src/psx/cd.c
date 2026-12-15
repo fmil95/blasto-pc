@@ -17,6 +17,7 @@
 
 #include "libcd.h"
 #include "psx_internal.h"
+#include "spu.h"
 
 #define RAW_SIZE 2352
 
@@ -151,15 +152,90 @@ static double sector_time(void)
     return (drive_mode & CdlModeSpeed) ? 1.0 / 150.0 : 1.0 / 75.0;
 }
 
-/* Is the current sector an XA audio sector the drive plays itself? */
-static int is_xa_audio(const uint8_t *raw)
+/* ---- XA audio ------------------------------------------------------------ */
+/* In real-time mode the drive decodes XA-ADPCM sectors itself and sends the
+ * sound to the SPU's CD input; those sectors never reach the CPU. With the
+ * filter on, audio sectors of other files/channels are dropped. */
+
+static int32_t xa_prev[2][2];
+
+static void xa_reset(void)
 {
-    uint8_t submode = raw[18];
+    memset(xa_prev, 0, sizeof(xa_prev));
+}
+
+static void xa_decode(const uint8_t *raw)
+{
+    static const int k0[4] = {0, 60, 115, 98}, k1[4] = {0, 0, -52, -55};
+    static int16_t out[18 * 8 * 28 * 2];
+    uint8_t coding = raw[19];
+    int stereo = coding & 1;
+    int rate = (coding & 4) ? 18900 : 37800;
+    int bits8 = (coding & 0x30) == 0x10;
+    int units = bits8 ? 4 : 8;
+    int frames = 0;
+    int g, u, i;
+
+    for (g = 0; g < 18; g++)
+    {
+        const uint8_t *grp = raw + 24 + g * 128;
+        for (u = 0; u < units; u++)
+        {
+            int ch = stereo ? (u & 1) : 0;
+            int head = grp[4 + u];
+            int shift = head & 0x0F, filter = (head >> 4) & 3;
+            int base = stereo ? (g * units / 2 + u / 2) * 28 : (g * units + u) * 28;
+
+            if (shift > 12)
+            {
+                shift = 9;
+            }
+            for (i = 0; i < 28; i++)
+            {
+                int32_t s;
+                if (bits8)
+                {
+                    s = (int16_t)(grp[16 + i * 4 + u] << 8) >> shift;
+                }
+                else
+                {
+                    int nib = (grp[16 + i * 4 + u / 2] >> ((u & 1) * 4)) & 0x0F;
+                    s = (int16_t)(nib << 12) >> shift;
+                }
+                s += (xa_prev[ch][0] * k0[filter] + xa_prev[ch][1] * k1[filter] + 32) >> 6;
+                if (s > 32767) s = 32767;
+                if (s < -32768) s = -32768;
+                xa_prev[ch][1] = xa_prev[ch][0];
+                xa_prev[ch][0] = s;
+                if (stereo)
+                {
+                    out[(base + i) * 2 + ch] = (int16_t)s;
+                }
+                else
+                {
+                    out[(base + i) * 2] = out[(base + i) * 2 + 1] = (int16_t)s;
+                }
+            }
+        }
+    }
+    frames = 18 * units * 28 / (stereo ? 2 : 1);
+    spu_cd_input(out, frames, rate);
+}
+
+/* Returns 1 if the sector went to the XA decoder (or was filtered out). */
+static int xa_sector(const uint8_t *raw)
+{
+    uint8_t file = raw[16], chan = raw[17], submode = raw[18];
 
     if (!(drive_mode & CdlModeRT) || !(submode & 0x04))
     {
         return 0;
     }
+    if ((drive_mode & CdlModeSF) && (file != filter.file || chan != filter.chan))
+    {
+        return 1;
+    }
+    xa_decode(raw);
     return 1;
 }
 
@@ -221,10 +297,8 @@ void psx_cd_irq(void)
             next_sector_time = now; /* do not try to catch up after a stall */
         }
         memcpy(&last_pos, &sector[12], 4);
-        if (streaming == CdlReadS && is_xa_audio(sector))
+        if (xa_sector(sector))
         {
-            /* XA audio goes to the sound output, not to the CPU (the XA
-             * decoder is not written yet: the sector is skipped) */
             continue;
         }
         sector_off = 0;
@@ -277,6 +351,10 @@ static int control(u_char com, u_char *param, u_char *result)
                 target_lba = CdPosToInt((CdlLOC *)param);
             }
             stream_lba = target_lba;
+            if (!streaming)
+            {
+                xa_reset();
+            }
             streaming = com;
             sector_ready = 0;
             next_sector_time = psx_time() + 0.005;

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -449,6 +450,7 @@ static void start_hardware(void)
     EnterCriticalSection(&cpu);
     CreateThread(NULL, 0, hw_thread, NULL, 0, &hw_thread_id);
     WaitForSingleObject(hw_ready, INFINITE);
+    psx_audio_start();
 }
 
 static void set_overlay_range(HMODULE module)

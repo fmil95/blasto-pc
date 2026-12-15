@@ -96,6 +96,9 @@ void render_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, in
  * display is off. */
 int psx_gpu_scanout(uint32_t *dst, int *w, int *h);
 
+/* ---- audio_out.c: starts the sound output thread ------------------------- */
+void psx_audio_start(void);
+
 /* ---- pad.c --------------------------------------------------------------- */
 void psx_pad_key(int vk, int down);
 

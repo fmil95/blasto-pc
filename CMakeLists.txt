@@ -35,6 +35,7 @@ add_library(psx SHARED
     ${PORT}/src/psx/pad.c
     ${PORT}/src/psx/libsnd.c
     ${PORT}/src/psx/spu.c
+    ${PORT}/src/psx/audio_out.c
     ${PORT}/src/psx/card.c
     ${PORT}/src/psx/libc.c
 )

@@ -34,8 +34,19 @@ void spu_voice_key_on(int voice);
 void spu_voice_key_off(int voice);
 /* Nonzero while the voice is sounding (envelope not finished). */
 int spu_voice_active(int voice);
+/* Nonzero once the voice is keyed off or silent. */
+int spu_voice_releasing(int voice);
 
 void spu_set_master_volume(int16_t left, int16_t right);
 void spu_set_reverb(int type, int16_t depth_left, int16_t depth_right);
+
+/* CD audio input (decoded XA, later CD-DA): stereo frames at `rate` Hz. */
+void spu_cd_input(const int16_t *frames, int count, int rate);
+void spu_cd_flush(void);
+void spu_set_cd_volume(int16_t left, int16_t right); /* 0..0x7FFF */
+void spu_set_cd_mute(int mute);
+
+/* Output: renders stereo 16-bit frames at 44100 Hz. */
+void spu_render(int16_t *out, int frames);
 
 #endif /* PSX_SPU_H */
