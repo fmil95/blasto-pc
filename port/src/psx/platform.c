@@ -1,0 +1,609 @@
+/*
+ * platform.c: the window, the 60 Hz clock, configuration and the overlay
+ * loader (what the PS1 did by chain-loading PS-EXEs).
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "psx_internal.h"
+#include "psxpc.h"
+
+/* ---- memory the PS1 had at fixed addresses -------------------------------- */
+
+/* The 1 KB scratchpad (0x1F800000). */
+__declspec(dllexport) u_char psx_scratchpad[0x400];
+/* The boot parameter block (0x80010000), kept across overlays. */
+__declspec(dllexport) u_char psx_boot_params[0x100];
+/* Start of the running overlay: primitive links are offsets from it. */
+__declspec(dllexport) u_char *psx_prim_base;
+
+/* ---- logging ------------------------------------------------------------- */
+
+static FILE *log_file;
+
+void psx_log(const char *fmt, ...)
+{
+    va_list ap;
+    char buf[1024];
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    OutputDebugStringA(buf);
+    if (log_file != NULL)
+    {
+        fputs(buf, log_file);
+        fflush(log_file);
+    }
+}
+
+void psx_fatal(const char *fmt, ...)
+{
+    va_list ap;
+    char buf[1024];
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    psx_log("FATAL: %s\n", buf);
+    MessageBoxA(NULL, buf, "Blasto", MB_ICONERROR | MB_OK);
+    ExitProcess(1);
+}
+
+/* ---- configuration -------------------------------------------------------- */
+
+static char base_dir[MAX_PATH];
+static char disc_path[MAX_PATH];
+
+const char *psx_base_dir(void)
+{
+    return base_dir;
+}
+
+const char *psx_disc_path(void)
+{
+    return disc_path;
+}
+
+static void trim(char *s)
+{
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t' || e[-1] == '"'))
+    {
+        *--e = 0;
+    }
+}
+
+/* Disc image: first command-line argument, else "disc=" in blasto.ini. */
+static int dump_frames; /* dump=N: save the screen every N vertical blanks */
+
+static void load_config(int argc, char **argv)
+{
+    char path[MAX_PATH];
+    char line[1024];
+    FILE *f;
+    char *p;
+
+    GetModuleFileNameA(NULL, base_dir, sizeof(base_dir));
+    p = strrchr(base_dir, '\\');
+    if (p != NULL)
+    {
+        p[1] = 0;
+    }
+
+    snprintf(path, sizeof(path), "%sblasto.log", base_dir);
+    log_file = fopen(path, "w");
+
+    if (argc > 1)
+    {
+        strncpy(disc_path, argv[1], sizeof(disc_path) - 1);
+        trim(disc_path);
+    }
+    snprintf(path, sizeof(path), "%sblasto.ini", base_dir);
+    f = fopen(path, "r");
+    if (f != NULL)
+    {
+        while (fgets(line, sizeof(line), f) != NULL)
+        {
+            trim(line);
+            if (disc_path[0] == 0 && strncmp(line, "disc=", 5) == 0)
+            {
+                p = line + 5;
+                while (*p == ' ' || *p == '"')
+                {
+                    p++;
+                }
+                strncpy(disc_path, p, sizeof(disc_path) - 1);
+            }
+            if (strncmp(line, "dump=", 5) == 0)
+            {
+                dump_frames = atoi(line + 5);
+            }
+        }
+        fclose(f);
+    }
+    if (disc_path[0] == 0)
+    {
+        psx_fatal("No disc image.\n\nPass the path of your Blasto (USA) .bin or .cue on the command line, "
+                  "or put a line\n\n    disc=C:\\path\\to\\Blasto (USA).bin\n\nin %sblasto.ini.",
+                  base_dir);
+    }
+}
+
+/* ---- window (hardware thread) ---------------------------------------------- */
+
+static HWND window;
+static BITMAPINFO frame_info;
+static uint32_t frame_pixels[640 * 512];
+static int frame_w = 320, frame_h = 240;
+
+static void paint(HDC dc)
+{
+    RECT rc;
+    int cw, ch, w, h, x, y;
+
+    GetClientRect(window, &rc);
+    cw = rc.right;
+    ch = rc.bottom;
+    /* 4:3, centred */
+    w = cw;
+    h = cw * 3 / 4;
+    if (h > ch)
+    {
+        h = ch;
+        w = ch * 4 / 3;
+    }
+    x = (cw - w) / 2;
+    y = (ch - h) / 2;
+    PatBlt(dc, 0, 0, cw, y, BLACKNESS);
+    PatBlt(dc, 0, y + h, cw, ch - y - h, BLACKNESS);
+    PatBlt(dc, 0, y, x, h, BLACKNESS);
+    PatBlt(dc, x + w, y, cw - x - w, h, BLACKNESS);
+    frame_info.bmiHeader.biWidth = frame_w;
+    frame_info.bmiHeader.biHeight = -frame_h;
+    SetStretchBltMode(dc, COLORONCOLOR);
+    StretchDIBits(dc, x, y, w, h, 0, 0, frame_w, frame_h, frame_pixels, &frame_info, DIB_RGB_COLORS, SRCCOPY);
+}
+
+static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+        case WM_CLOSE:
+            ExitProcess(0);
+            return 0;
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000))
+            {
+                ExitProcess(0);
+            }
+            psx_pad_key((int)wp, 1);
+            return 0;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            psx_pad_key((int)wp, 0);
+            return 0;
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            paint(dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void create_window(void)
+{
+    WNDCLASSA wc;
+    RECT rc = {0, 0, 960, 720};
+    DWORD style = WS_OVERLAPPEDWINDOW;
+
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(GetModuleHandleA(NULL), MAKEINTRESOURCE(1));
+    wc.lpszClassName = "BlastoPC";
+    RegisterClassA(&wc);
+    AdjustWindowRect(&rc, style, FALSE);
+    window = CreateWindowA("BlastoPC", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                           rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+    ShowWindow(window, SW_SHOW);
+
+    frame_info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    frame_info.bmiHeader.biPlanes = 1;
+    frame_info.bmiHeader.biBitCount = 32;
+    frame_info.bmiHeader.biCompression = BI_RGB;
+}
+
+/* Debugging aid: writes the frame to dump\NNNNNN.bmp. */
+static void dump_frame(void)
+{
+    char path[MAX_PATH];
+    BITMAPFILEHEADER fh;
+    BITMAPINFOHEADER ih;
+    FILE *f;
+
+    snprintf(path, sizeof(path), "%sdump", base_dir);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof(path), "%sdump\\%06u.bmp", base_dir, (unsigned)psx_vblank_count);
+    f = fopen(path, "wb");
+    if (f == NULL)
+    {
+        return;
+    }
+    memset(&fh, 0, sizeof(fh));
+    memset(&ih, 0, sizeof(ih));
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(fh) + sizeof(ih);
+    fh.bfSize = fh.bfOffBits + frame_w * frame_h * 4;
+    ih.biSize = sizeof(ih);
+    ih.biWidth = frame_w;
+    ih.biHeight = -frame_h;
+    ih.biPlanes = 1;
+    ih.biBitCount = 32;
+    fwrite(&fh, sizeof(fh), 1, f);
+    fwrite(&ih, sizeof(ih), 1, f);
+    fwrite(frame_pixels, 4, frame_w * frame_h, f);
+    fclose(f);
+}
+
+static void present(void)
+{
+    HDC dc;
+    int w, h;
+
+    if (psx_gpu_scanout(frame_pixels, &w, &h))
+    {
+        frame_w = w;
+        frame_h = h;
+    }
+    else
+    {
+        frame_w = 320;
+        frame_h = 240;
+        memset(frame_pixels, 0, 320 * 240 * 4);
+    }
+    if (dump_frames > 0 && psx_vblank_count % dump_frames == 0)
+    {
+        dump_frame();
+    }
+    dc = GetDC(window);
+    paint(dc);
+    ReleaseDC(window, dc);
+}
+
+/* ---- clock and interrupts ---------------------------------------------------- */
+
+#define FRAME_TIME (1001.0 / 60000.0) /* NTSC field rate, 59.94 Hz */
+
+static LARGE_INTEGER clock_freq, clock_start;
+volatile uint32_t psx_vblank_count;
+
+static CRITICAL_SECTION cpu;      /* held by the game thread while it runs */
+static HANDLE game_thread;
+static HANDLE hw_wake;            /* wakes the hardware thread early */
+static HANDLE irq_done;           /* set after each delivery */
+static HANDLE hw_ready;
+static volatile LONG vblank_due;
+static volatile LONG irq_flag;
+volatile LONG psx_critical;       /* EnterCriticalSection depth */
+static uintptr_t overlay_lo, overlay_hi;
+static DWORD hw_thread_id;
+
+double psx_time(void)
+{
+    LARGE_INTEGER now;
+
+    QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - clock_start.QuadPart) / (double)clock_freq.QuadPart;
+}
+
+void psx_irq_raise(void)
+{
+    InterlockedExchange(&irq_flag, 1);
+    SetEvent(hw_wake);
+}
+
+static int irq_pending(void)
+{
+    return vblank_due || irq_flag || psx_cd_irq_pending() || psx_gpu_irq_pending() || psx_mdec_irq_pending();
+}
+
+/* Runs on the hardware thread while the game thread is stopped. */
+static void deliver(void)
+{
+    InterlockedExchange(&irq_flag, 0);
+    if (InterlockedExchange(&vblank_due, 0))
+    {
+        psx_vblank_count++;
+        psx_pad_vblank();
+        psx_snd_vblank();
+        psx_etc_vblank();
+    }
+    psx_cd_irq();
+    psx_gpu_irq();
+    psx_mdec_irq();
+    SetEvent(irq_done);
+}
+
+static void try_deliver(void)
+{
+    CONTEXT ctx;
+
+    if (psx_critical)
+    {
+        return;
+    }
+    if (TryEnterCriticalSection(&cpu))
+    {
+        /* the game thread is parked in a library wait */
+        if (!psx_critical)
+        {
+            deliver();
+        }
+        LeaveCriticalSection(&cpu);
+        return;
+    }
+    if (SuspendThread(game_thread) == (DWORD)-1)
+    {
+        return;
+    }
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(game_thread, &ctx) && !psx_critical && ctx.Eip >= overlay_lo && ctx.Eip < overlay_hi)
+    {
+        deliver();
+    }
+    ResumeThread(game_thread);
+}
+
+static DWORD WINAPI hw_thread(LPVOID unused)
+{
+    double next_vblank = FRAME_TIME;
+
+    create_window();
+    SetEvent(hw_ready);
+    for (;;)
+    {
+        MSG msg;
+        double now;
+
+        MsgWaitForMultipleObjects(1, &hw_wake, FALSE, 1, QS_ALLINPUT);
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        now = psx_time();
+        if (now >= next_vblank)
+        {
+            next_vblank += FRAME_TIME;
+            if (now - next_vblank > 0.1)
+            {
+                next_vblank = now + FRAME_TIME; /* fell far behind */
+            }
+            InterlockedExchange(&vblank_due, 1);
+            present();
+        }
+        if (irq_pending())
+        {
+            try_deliver();
+        }
+    }
+}
+
+void psx_safe_point(void)
+{
+    if (GetCurrentThreadId() == hw_thread_id)
+    {
+        return; /* inside an interrupt */
+    }
+    if (irq_pending() && !psx_critical)
+    {
+        ResetEvent(irq_done);
+        LeaveCriticalSection(&cpu);
+        SetEvent(hw_wake);
+        WaitForSingleObject(irq_done, 2);
+        EnterCriticalSection(&cpu);
+    }
+}
+
+void psx_park_until(int (*cond)(void *), void *arg)
+{
+    if (cond(arg) || GetCurrentThreadId() == hw_thread_id)
+    {
+        return; /* done, or inside an interrupt (which must not wait) */
+    }
+    LeaveCriticalSection(&cpu);
+    while (!cond(arg))
+    {
+        SetEvent(hw_wake);
+        WaitForSingleObject(irq_done, 1);
+    }
+    EnterCriticalSection(&cpu);
+}
+
+static void start_hardware(void)
+{
+    QueryPerformanceFrequency(&clock_freq);
+    QueryPerformanceCounter(&clock_start);
+    timeBeginPeriod(1);
+    InitializeCriticalSection(&cpu);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &game_thread,
+                    THREAD_ALL_ACCESS, FALSE, 0);
+    hw_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    irq_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    hw_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+    EnterCriticalSection(&cpu);
+    CreateThread(NULL, 0, hw_thread, NULL, 0, &hw_thread_id);
+    WaitForSingleObject(hw_ready, INFINITE);
+}
+
+static void set_overlay_range(HMODULE module)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)module;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((uint8_t *)module + dos->e_lfanew);
+
+    overlay_lo = (uintptr_t)module;
+    overlay_hi = overlay_lo + nt->OptionalHeader.SizeOfImage;
+}
+
+/* ---- overlays ----------------------------------------------------------------- */
+
+static jmp_buf exec_jump;
+static char exec_name[16];
+
+void psx_run_executable(const char *name)
+{
+    strncpy(exec_name, name, sizeof(exec_name) - 1);
+    psx_log("exec %s\n", exec_name);
+    longjmp(exec_jump, 1);
+}
+
+/* The state SCUS_944.12 left for FRONTEND (decomp src/boot/main.c). */
+static void init_boot_params(void)
+{
+    static const u_char unk30[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    u_char *p = psx_boot_params;
+
+    memset(p, 0, sizeof(psx_boot_params));
+    memcpy(p + 0x0C, "FRONTEND", 9);
+    *(int32_t *)(p + 0x18) = 110;
+    *(int32_t *)(p + 0x1C) = 110;
+    *(int32_t *)(p + 0x20) = 127;
+    *(int32_t *)(p + 0x24) = 10;
+    *(int32_t *)(p + 0x28) = 1;
+    memcpy(p + 0x30, unk30, 12);
+}
+
+/* ---- crash reports ---------------------------------------------------------- */
+
+static void log_address(const char *what, uintptr_t addr)
+{
+    HMODULE mod = NULL;
+    char name[MAX_PATH] = "?";
+
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCSTR)addr, &mod);
+    if (mod != NULL)
+    {
+        char *base;
+        GetModuleFileNameA(mod, name, sizeof(name));
+        base = strrchr(name, '\\');
+        psx_log("  %s %08x = %s+0x%x\n", what, (unsigned)addr, base ? base + 1 : name,
+                (unsigned)(addr - (uintptr_t)mod));
+    }
+    else
+    {
+        psx_log("  %s %08x\n", what, (unsigned)addr);
+    }
+}
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
+{
+    CONTEXT *c = ep->ContextRecord;
+    uintptr_t *frame = (uintptr_t *)c->Ebp;
+    int i;
+
+    psx_log("crash: exception %08x on thread %u\n", (unsigned)ep->ExceptionRecord->ExceptionCode,
+            (unsigned)GetCurrentThreadId());
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    {
+        psx_log("  %s address %08x\n", ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
+                (unsigned)ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    log_address("eip", c->Eip);
+    psx_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x esp %08x ebp %08x\n", (unsigned)c->Eax,
+            (unsigned)c->Ebx, (unsigned)c->Ecx, (unsigned)c->Edx, (unsigned)c->Esi, (unsigned)c->Edi,
+            (unsigned)c->Esp, (unsigned)c->Ebp);
+    /* return addresses found on the stack (frame pointers are omitted) */
+    {
+        uintptr_t *sp = (uintptr_t *)c->Esp;
+        int found = 0;
+        for (i = 0; i < 2048 && found < 16; i++)
+        {
+            MEMORY_BASIC_INFORMATION mbi;
+            uintptr_t v;
+            if (IsBadReadPtr(&sp[i], 4))
+            {
+                break;
+            }
+            v = sp[i];
+            if (VirtualQuery((void *)v, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE)) &&
+                mbi.Type == MEM_IMAGE)
+            {
+                log_address("ret?", v);
+                found++;
+            }
+        }
+    }
+    (void)frame;
+    ExitProcess(3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+PSXAPI int psx_main(int argc, char **argv)
+{
+    SetUnhandledExceptionFilter(crash_handler);
+    char dll[MAX_PATH];
+    char name[16];
+    HMODULE module;
+    void (*entry)(void);
+    size_t i;
+
+    load_config(argc, argv);
+    render_init();
+    psx_gte_init();
+    init_boot_params();
+    start_hardware();
+
+    strcpy(name, "FRONTEND");
+    for (;;)
+    {
+        for (i = 0; name[i] != 0; i++)
+        {
+            name[i] = (char)tolower((unsigned char)name[i]);
+        }
+        snprintf(dll, sizeof(dll), "%s%s.dll", base_dir, name);
+        module = LoadLibraryA(dll);
+        if (module == NULL)
+        {
+            psx_fatal("Cannot load %s: that part of the game is not ported yet.", dll);
+        }
+        entry = (void (*)(void))GetProcAddress(module, "overlay_entry");
+        if (entry == NULL)
+        {
+            psx_fatal("%s has no overlay_entry.", dll);
+        }
+        set_overlay_range(module);
+        psx_log("running %s\n", dll);
+        if (setjmp(exec_jump) == 0)
+        {
+            entry();
+            /* main() returned: the PS1 would sit there forever. */
+            psx_log("%s returned from main\n", name);
+            return 0;
+        }
+        /* RunExecutable: drop this overlay's callbacks and switch. */
+        overlay_lo = overlay_hi = 0;
+        psx_critical = 0;
+        psx_etc_reset();
+        psx_cd_reset();
+        psx_gpu_reset();
+        psx_mdec_reset();
+        FreeLibrary(module);
+        strcpy(name, exec_name);
+    }
+}

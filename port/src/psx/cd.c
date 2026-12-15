@@ -1,0 +1,689 @@
+/*
+ * cd.c: native libcd over the user's disc image.
+ *
+ * Reads a single-track MODE2/2352 image (.bin, or the .bin a .cue names) by
+ * sector number. Commands complete after a short delay and their callbacks
+ * are delivered as interrupts (psx_internal.h), like the PS1's drive did:
+ * the game's loaders are callback-driven state machines that depend on
+ * that ordering. Data reads finish almost at once; ReadS/ReadN streams
+ * deliver sectors at the drive's real rate (75 or 150 per second) because
+ * XA audio and movies are timed by it.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "libcd.h"
+#include "psx_internal.h"
+
+#define RAW_SIZE 2352
+
+/* ---- disc image ------------------------------------------------------- */
+
+static FILE *image;
+static int image_sectors;
+
+static void open_image(void)
+{
+    char path[MAX_PATH];
+    const char *disc = psx_disc_path();
+    size_t n = strlen(disc);
+
+    if (image != NULL)
+    {
+        return;
+    }
+    strncpy(path, disc, sizeof(path) - 1);
+    path[sizeof(path) - 1] = 0;
+    if (n > 4 && _stricmp(disc + n - 4, ".cue") == 0)
+    {
+        /* FILE "name.bin" BINARY, relative to the .cue */
+        FILE *cue = fopen(disc, "r");
+        char line[512];
+        if (cue == NULL)
+        {
+            psx_fatal("Cannot open %s", disc);
+        }
+        while (fgets(line, sizeof(line), cue) != NULL)
+        {
+            char *a = strchr(line, '"'), *b = a ? strchr(a + 1, '"') : NULL;
+            if (strstr(line, "FILE") != NULL && a != NULL && b != NULL)
+            {
+                char *slash;
+                *b = 0;
+                slash = strrchr(path, '\\');
+                if (slash == NULL)
+                {
+                    slash = strrchr(path, '/');
+                }
+                if (slash != NULL && strchr(a + 1, ':') == NULL)
+                {
+                    strcpy(slash + 1, a + 1);
+                }
+                else
+                {
+                    strncpy(path, a + 1, sizeof(path) - 1);
+                }
+                break;
+            }
+        }
+        fclose(cue);
+    }
+    image = fopen(path, "rb");
+    if (image == NULL)
+    {
+        psx_fatal("Cannot open the disc image %s", path);
+    }
+    _fseeki64(image, 0, SEEK_END);
+    image_sectors = (int)(_ftelli64(image) / RAW_SIZE);
+    psx_log("disc: %s, %d sectors\n", path, image_sectors);
+}
+
+static int read_raw(int lba, uint8_t *raw)
+{
+    if (lba < 0 || lba >= image_sectors)
+    {
+        memset(raw, 0, RAW_SIZE);
+        return 0;
+    }
+    _fseeki64(image, (long long)lba * RAW_SIZE, SEEK_SET);
+    return fread(raw, 1, RAW_SIZE, image) == RAW_SIZE;
+}
+
+/* ---- positions -------------------------------------------------------- */
+
+CdlLOC *CdIntToPos(int i, CdlLOC *p)
+{
+    int n = i + 150;
+
+    p->sector = (u_char)itob(n % 75);
+    p->second = (u_char)itob(n / 75 % 60);
+    p->minute = (u_char)itob(n / 75 / 60);
+    return p;
+}
+
+int CdPosToInt(CdlLOC *p)
+{
+    return (btoi(p->minute) * 60 + btoi(p->second)) * 75 + btoi(p->sector) - 150;
+}
+
+/* ---- drive state ------------------------------------------------------ */
+
+static CdlCB sync_cb, ready_cb, read_cb;
+static int target_lba;       /* Setloc */
+static int drive_mode;       /* Setmode */
+static CdlFILTER filter;
+static int last_com;
+static volatile int cmd_busy; /* a command waits for its completion interrupt */
+static double cmd_done_time;
+static u_char cmd_result[8];
+
+static volatile int streaming; /* 0, CdlReadN or CdlReadS */
+static int stream_lba;
+static double next_sector_time;
+static uint8_t sector[RAW_SIZE];
+static int sector_off;        /* CdGetSector read position */
+static volatile int sector_ready;
+static CdlLOC last_pos;
+
+static volatile int read_busy; /* CdRead */
+static int read_left;
+static double read_done_time;
+
+void psx_cd_reset(void)
+{
+    sync_cb = ready_cb = read_cb = NULL;
+    cmd_busy = 0;
+    streaming = 0;
+    read_busy = 0;
+    sector_ready = 0;
+}
+
+static u_char drive_status(void)
+{
+    return (u_char)(CdlStatStandby | (streaming ? CdlStatRead : 0));
+}
+
+static double sector_time(void)
+{
+    return (drive_mode & CdlModeSpeed) ? 1.0 / 150.0 : 1.0 / 75.0;
+}
+
+/* Is the current sector an XA audio sector the drive plays itself? */
+static int is_xa_audio(const uint8_t *raw)
+{
+    uint8_t submode = raw[18];
+
+    if (!(drive_mode & CdlModeRT) || !(submode & 0x04))
+    {
+        return 0;
+    }
+    return 1;
+}
+
+/* ---- interrupts --------------------------------------------------------- */
+
+int psx_cd_irq_pending(void)
+{
+    double now;
+
+    if (!cmd_busy && !read_busy && !streaming)
+    {
+        return 0;
+    }
+    now = psx_time();
+    return (cmd_busy && now >= cmd_done_time) || (read_busy && now >= read_done_time) ||
+           (streaming && now >= next_sector_time);
+}
+
+void psx_cd_irq(void)
+{
+    double now = psx_time();
+
+    if (cmd_busy && now >= cmd_done_time)
+    {
+        cmd_busy = 0;
+        if (sync_cb != NULL)
+        {
+            cmd_result[0] = drive_status();
+            sync_cb(CdlComplete, cmd_result);
+        }
+    }
+    if (read_busy && now >= read_done_time)
+    {
+        read_busy = 0;
+        read_left = 0;
+        if (read_cb != NULL)
+        {
+            cmd_result[0] = drive_status();
+            read_cb(CdlComplete, cmd_result);
+        }
+    }
+    /* at most a few sectors per delivery, so callbacks keep their pace */
+    while (streaming && now >= next_sector_time)
+    {
+        if (stream_lba >= image_sectors)
+        {
+            streaming = 0;
+            if (ready_cb != NULL)
+            {
+                cmd_result[0] = drive_status();
+                ready_cb(CdlDataEnd, cmd_result);
+            }
+            break;
+        }
+        read_raw(stream_lba++, sector);
+        next_sector_time += sector_time();
+        if (now - next_sector_time > 0.25)
+        {
+            next_sector_time = now; /* do not try to catch up after a stall */
+        }
+        memcpy(&last_pos, &sector[12], 4);
+        if (streaming == CdlReadS && is_xa_audio(sector))
+        {
+            /* XA audio goes to the sound output, not to the CPU (the XA
+             * decoder is not written yet: the sector is skipped) */
+            continue;
+        }
+        sector_off = 0;
+        sector_ready = 1;
+        if (ready_cb != NULL)
+        {
+            cmd_result[0] = drive_status();
+            ready_cb(CdlDataReady, cmd_result);
+        }
+        break;
+    }
+}
+
+/* ---- commands ------------------------------------------------------------- */
+
+static void complete_later(void)
+{
+    cmd_busy = 1;
+    cmd_done_time = psx_time() + 0.001;
+    psx_irq_raise();
+}
+
+static int control(u_char com, u_char *param, u_char *result)
+{
+    last_com = com;
+    switch (com)
+    {
+        case CdlSetloc:
+            if (param != NULL)
+            {
+                target_lba = CdPosToInt((CdlLOC *)param);
+            }
+            break;
+        case CdlSetmode:
+            if (param != NULL)
+            {
+                drive_mode = param[0];
+            }
+            break;
+        case CdlSetfilter:
+            if (param != NULL)
+            {
+                filter = *(CdlFILTER *)param;
+            }
+            break;
+        case CdlReadN:
+        case CdlReadS:
+            if (param != NULL)
+            {
+                target_lba = CdPosToInt((CdlLOC *)param);
+            }
+            stream_lba = target_lba;
+            streaming = com;
+            sector_ready = 0;
+            next_sector_time = psx_time() + 0.005;
+            break;
+        case CdlSeekL:
+        case CdlSeekP:
+            if (param != NULL)
+            {
+                target_lba = CdPosToInt((CdlLOC *)param);
+            }
+            streaming = 0;
+            break;
+        case CdlPause:
+        case CdlStop:
+        case CdlStandby:
+            streaming = 0;
+            break;
+        case CdlGetlocL:
+            if (result != NULL)
+            {
+                memcpy(result, &sector[12], 8);
+            }
+            break;
+        case CdlGetlocP:
+            if (result != NULL)
+            {
+                result[0] = 1;
+                result[1] = 1;
+                memcpy(&result[2], &last_pos, 3);
+                memcpy(&result[5], &last_pos, 3);
+            }
+            break;
+        case CdlGetTN:
+            if (result != NULL)
+            {
+                result[0] = drive_status();
+                result[1] = 1;
+                result[2] = 1;
+            }
+            break;
+        case CdlGetTD:
+            if (result != NULL)
+            {
+                result[0] = drive_status();
+                result[1] = 0;
+                result[2] = 0;
+            }
+            break;
+        default:
+            break;
+    }
+    if (result != NULL && com != CdlGetlocL && com != CdlGetlocP && com != CdlGetTN && com != CdlGetTD)
+    {
+        result[0] = drive_status();
+    }
+    complete_later();
+    return 1;
+}
+
+int CdControl(u_char com, u_char *param, u_char *result)
+{
+    psx_safe_point();
+    return control(com, param, result);
+}
+
+int CdControlF(u_char com, u_char *param)
+{
+    return control(com, param, NULL);
+}
+
+static int cmd_idle(void *unused)
+{
+    return !cmd_busy;
+}
+
+int CdControlB(u_char com, u_char *param, u_char *result)
+{
+    int r = control(com, param, result);
+
+    psx_park_until(cmd_idle, NULL);
+    return r;
+}
+
+int CdSync(int mode, u_char *result)
+{
+    if (mode == 0)
+    {
+        psx_park_until(cmd_idle, NULL);
+    }
+    else
+    {
+        psx_safe_point();
+    }
+    if (result != NULL)
+    {
+        result[0] = drive_status();
+    }
+    return cmd_busy ? CdlNoIntr : CdlComplete;
+}
+
+int CdReady(int mode, u_char *result)
+{
+    psx_safe_point();
+    if (result != NULL)
+    {
+        result[0] = drive_status();
+    }
+    if (sector_ready)
+    {
+        sector_ready = 0;
+        return CdlDataReady;
+    }
+    return CdlNoIntr;
+}
+
+CdlCB CdSyncCallback(CdlCB func)
+{
+    CdlCB old = sync_cb;
+    sync_cb = func;
+    return old;
+}
+
+CdlCB CdReadyCallback(CdlCB func)
+{
+    CdlCB old = ready_cb;
+    ready_cb = func;
+    return old;
+}
+
+CdlCB CdReadCallback(CdlCB func)
+{
+    CdlCB old = read_cb;
+    read_cb = func;
+    return old;
+}
+
+int CdGetSector(void *madr, int size)
+{
+    /* 2340 bytes from the header with CdlModeSize1, else the 2048 data bytes */
+    int base = (drive_mode & CdlModeSize1) ? 12 : 24;
+    int bytes = size * 4;
+
+    if (sector_off + bytes > RAW_SIZE - base)
+    {
+        bytes = RAW_SIZE - base - sector_off;
+    }
+    if (bytes > 0)
+    {
+        memcpy(madr, &sector[base + sector_off], bytes);
+        sector_off += bytes;
+    }
+    return 1;
+}
+
+/* ---- data reads -------------------------------------------------------------- */
+
+int CdRead(int sectors, u_long *buf, int mode)
+{
+    uint8_t raw[RAW_SIZE];
+    uint8_t *dst = (uint8_t *)buf;
+    int size = (mode & CdlModeSize1) ? 2340 : (mode & CdlModeSize0) ? 2328 : 2048;
+    int base = (mode & CdlModeSize1) ? 12 : 24;
+    int i;
+
+    drive_mode = mode;
+    streaming = 0;
+    for (i = 0; i < sectors; i++)
+    {
+        read_raw(target_lba + i, raw);
+        memcpy(dst, raw + base, size);
+        dst += size;
+    }
+    memcpy(sector, raw, RAW_SIZE);
+    target_lba += sectors;
+    read_left = sectors;
+    read_busy = 1;
+    read_done_time = psx_time() + 0.001;
+    psx_irq_raise();
+    return 1;
+}
+
+static int read_idle(void *unused)
+{
+    return !read_busy;
+}
+
+int CdReadSync(int mode, u_char *result)
+{
+    if (mode == 0)
+    {
+        psx_park_until(read_idle, NULL);
+    }
+    else
+    {
+        psx_safe_point();
+    }
+    if (result != NULL)
+    {
+        result[0] = drive_status();
+    }
+    return read_busy ? read_left : 0;
+}
+
+int CdReadBreak(void)
+{
+    read_busy = 0;
+    return 0;
+}
+
+/* ---- ISO 9660 ---------------------------------------------------------------- */
+
+static int read_data(int lba, uint8_t *data)
+{
+    uint8_t raw[RAW_SIZE];
+
+    if (!read_raw(lba, raw))
+    {
+        return 0;
+    }
+    memcpy(data, raw + 24, 2048);
+    return 1;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Finds `name` in the directory at `lba` (`size` bytes). */
+static int find_entry(int lba, uint32_t size, const char *name, int *out_lba, uint32_t *out_size, int *is_dir)
+{
+    uint8_t data[2048];
+    uint32_t done;
+
+    for (done = 0; done < size; done += 2048, lba++)
+    {
+        int off = 0;
+        if (!read_data(lba, data))
+        {
+            return 0;
+        }
+        while (off < 2048 && data[off] != 0)
+        {
+            uint8_t *rec = &data[off];
+            int len = rec[32];
+            char ident[64];
+            size_t n = strlen(name);
+
+            memcpy(ident, rec + 33, len);
+            ident[len] = 0;
+            if ((_strnicmp(ident, name, n) == 0 && (ident[n] == 0 || ident[n] == ';')) ||
+                _stricmp(ident, name) == 0)
+            {
+                *out_lba = (int)le32(rec + 2);
+                *out_size = le32(rec + 10);
+                *is_dir = (rec[25] & 2) != 0;
+                return 1;
+            }
+            off += rec[0];
+        }
+    }
+    return 0;
+}
+
+CdlFILE *CdSearchFile(CdlFILE *fp, char *name)
+{
+    uint8_t pvd[2048];
+    char path[128], *part, *next;
+    int lba, is_dir = 1;
+    uint32_t size;
+
+    open_image();
+    psx_safe_point();
+    if (!read_data(16, pvd))
+    {
+        return NULL;
+    }
+    lba = (int)le32(pvd + 156 + 2);
+    size = le32(pvd + 156 + 10);
+    strncpy(path, name, sizeof(path) - 1);
+    path[sizeof(path) - 1] = 0;
+    part = path;
+    while (*part == '\\' || *part == '/')
+    {
+        part++;
+    }
+    while (part != NULL && *part != 0)
+    {
+        next = strpbrk(part, "\\/");
+        if (next != NULL)
+        {
+            *next++ = 0;
+        }
+        if (!is_dir || !find_entry(lba, size, part, &lba, &size, &is_dir))
+        {
+            psx_log("CdSearchFile: %s not found\n", name);
+            return NULL;
+        }
+        if (next == NULL)
+        {
+            char *semi;
+            CdIntToPos(lba, &fp->pos);
+            fp->size = size;
+            strncpy(fp->name, part, sizeof(fp->name) - 1);
+            fp->name[sizeof(fp->name) - 1] = 0;
+            semi = strchr(fp->name, ';');
+            (void)semi;
+            return fp;
+        }
+        part = next;
+    }
+    return NULL;
+}
+
+/* ---- system ---------------------------------------------------------------------- */
+
+int CdInit(void)
+{
+    open_image();
+    psx_cd_reset();
+    drive_mode = 0;
+    return 1;
+}
+
+int CdReset(int mode)
+{
+    streaming = 0;
+    return 1;
+}
+
+void CdFlush(void)
+{
+}
+
+int CdSetDebug(int level)
+{
+    return 0;
+}
+
+int CdStatus(void)
+{
+    return drive_status();
+}
+
+int CdMode(void)
+{
+    return drive_mode;
+}
+
+int CdLastCom(void)
+{
+    return last_com;
+}
+
+CdlLOC *CdLastPos(void)
+{
+    return &last_pos;
+}
+
+int CdMix(CdlATV *vol)
+{
+    return 1;
+}
+
+/* ---- movie streaming (St*) --------------------------------------------------------
+ * Not implemented yet: the stream reports no data, so the movie player gives
+ * up after its retries and returns. A native STR reader goes here. */
+
+static void (*stream_cb)(void);
+
+void StSetRing(u_long *ring_addr, u_long ring_size)
+{
+}
+
+void StClearRing(void)
+{
+}
+
+void StUnSetRing(void)
+{
+}
+
+void StSetStream(u_long mode, u_long start_frame, u_long end_frame, void (*func1)(), void (*func2)())
+{
+    stream_cb = (void (*)(void))func1;
+}
+
+u_long StFreeRing(u_long *base)
+{
+    return 0;
+}
+
+u_long StGetNext(u_long **addr, u_long **header)
+{
+    return 1; /* no frame */
+}
+
+void StSetMask(u_long mask, u_long start, u_long end)
+{
+}
+
+void StCdInterrupt(void)
+{
+}
+
+int CdRead2(long mode)
+{
+    drive_mode = mode & 0xFF;
+    return 1;
+}

@@ -1,0 +1,820 @@
+/*
+ * gte.c: the geometry transformation engine as native fixed-point C.
+ *
+ * Same registers, same arithmetic (shifts, saturation, the reciprocal-table
+ * perspective division) as the coprocessor, so projected coordinates and Z
+ * values match the PS1 exactly. This is maths, not emulation of the
+ * coprocessor interface: the gte_* macros of inline_c.h call these
+ * functions directly.
+ */
+#include <string.h>
+
+#include "inline_c.h"
+#include "psx_internal.h"
+
+typedef struct
+{
+    /* data registers */
+    int16_t v[3][3]; /* V0..V2: x, y, z */
+    uint8_t rgbc[4];
+    uint16_t otz;
+    int32_t ir[4];   /* IR0..IR3 */
+    int32_t sxy[3][2];
+    uint16_t sz[4];  /* SZ0..SZ3 */
+    uint8_t rgb[3][4];
+    int32_t mac[4];  /* MAC0..MAC3 */
+    /* control registers */
+    int16_t rt[3][3];
+    int32_t tr[3];
+    int16_t llm[3][3];
+    int32_t bk[3];
+    int16_t lcm[3][3];
+    int32_t fc[3];
+    int32_t ofx, ofy;
+    uint16_t h;
+    int16_t dqa;
+    int32_t dqb;
+    int16_t zsf3, zsf4;
+    uint32_t flag;
+} Gte;
+
+static Gte g;
+
+/* ---- saturation ------------------------------------------------------------ */
+
+static int64_t mac_check(int n, int64_t v)
+{
+    /* MAC1..3 are 44-bit accumulators */
+    if (v > 0x7FFFFFFFFFFLL)
+    {
+        g.flag |= 1u << (31 - n);
+    }
+    else if (v < -0x80000000000LL)
+    {
+        g.flag |= 1u << (28 - n);
+    }
+    return (v << 20) >> 20;
+}
+
+static int32_t lim_ir(int n, int64_t v, int lm)
+{
+    int32_t lo = lm ? 0 : -0x8000;
+
+    if (v < lo)
+    {
+        g.flag |= 1u << (25 - n);
+        return lo;
+    }
+    if (v > 0x7FFF)
+    {
+        g.flag |= 1u << (25 - n);
+        return 0x7FFF;
+    }
+    return (int32_t)v;
+}
+
+static uint8_t lim_color(int n, int32_t v)
+{
+    if (v < 0)
+    {
+        g.flag |= 1u << (22 - n);
+        return 0;
+    }
+    if (v > 0xFF)
+    {
+        g.flag |= 1u << (22 - n);
+        return 0xFF;
+    }
+    return (uint8_t)v;
+}
+
+static uint16_t lim_sz(int64_t v)
+{
+    if (v < 0)
+    {
+        g.flag |= 1u << 18;
+        return 0;
+    }
+    if (v > 0xFFFF)
+    {
+        g.flag |= 1u << 18;
+        return 0xFFFF;
+    }
+    return (uint16_t)v;
+}
+
+static int32_t lim_sxy(int n, int64_t v)
+{
+    if (v < -0x400)
+    {
+        g.flag |= 1u << (14 - n);
+        return -0x400;
+    }
+    if (v > 0x3FF)
+    {
+        g.flag |= 1u << (14 - n);
+        return 0x3FF;
+    }
+    return (int32_t)v;
+}
+
+static int32_t lim_ir0(int64_t v)
+{
+    if (v < 0)
+    {
+        g.flag |= 1u << 12;
+        return 0;
+    }
+    if (v > 0x1000)
+    {
+        g.flag |= 1u << 12;
+        return 0x1000;
+    }
+    return (int32_t)v;
+}
+
+static void mac0_check(int64_t v)
+{
+    if (v > 0x7FFFFFFFLL)
+    {
+        g.flag |= 1u << 16;
+    }
+    else if (v < -0x80000000LL)
+    {
+        g.flag |= 1u << 15;
+    }
+}
+
+/* ---- perspective division (unsigned Newton-Raphson with the ROM table) ---- */
+
+static uint8_t unr_table[0x101];
+
+static void init_unr(void)
+{
+    int i;
+
+    for (i = 0; i < 0x101; i++)
+    {
+        int v = (0x40000 / (i + 0x100) + 1) / 2 - 0x101;
+        unr_table[i] = (uint8_t)(v < 0 ? 0 : v);
+    }
+}
+
+static uint32_t divide(uint32_t h, uint32_t sz)
+{
+    uint32_t z, n, d, u;
+    uint64_t r;
+
+    if (h >= sz * 2)
+    {
+        g.flag |= 1u << 17;
+        return 0x1FFFF;
+    }
+    z = 0;
+    while (z < 16 && !(sz & (0x8000 >> z)))
+    {
+        z++;
+    }
+    n = h << z;
+    d = sz << z;
+    u = unr_table[(d - 0x7FC0) >> 7] + 0x101;
+    d = (0x2000080 - d * u) >> 8;
+    d = (0x0000080 + d * u) >> 8;
+    r = ((uint64_t)n * d + 0x8000) >> 16;
+    return r > 0x1FFFF ? 0x1FFFF : (uint32_t)r;
+}
+
+/* ---- FIFOs ---------------------------------------------------------------------- */
+
+static void push_sz(uint16_t z)
+{
+    g.sz[0] = g.sz[1];
+    g.sz[1] = g.sz[2];
+    g.sz[2] = g.sz[3];
+    g.sz[3] = z;
+}
+
+static void push_sxy(int32_t x, int32_t y)
+{
+    g.sxy[0][0] = g.sxy[1][0];
+    g.sxy[0][1] = g.sxy[1][1];
+    g.sxy[1][0] = g.sxy[2][0];
+    g.sxy[1][1] = g.sxy[2][1];
+    g.sxy[2][0] = x;
+    g.sxy[2][1] = y;
+}
+
+static void push_color(void)
+{
+    memcpy(g.rgb[0], g.rgb[1], 4);
+    memcpy(g.rgb[1], g.rgb[2], 4);
+    g.rgb[2][0] = lim_color(1, g.mac[1] >> 4);
+    g.rgb[2][1] = lim_color(2, g.mac[2] >> 4);
+    g.rgb[2][2] = lim_color(3, g.mac[3] >> 4);
+    g.rgb[2][3] = g.rgbc[3];
+}
+
+/* ---- operations ----------------------------------------------------------------- */
+
+static void set_mac_ir(int64_t m1, int64_t m2, int64_t m3, int sh, int lm)
+{
+    g.mac[1] = (int32_t)(mac_check(1, m1) >> sh);
+    g.mac[2] = (int32_t)(mac_check(2, m2) >> sh);
+    g.mac[3] = (int32_t)(mac_check(3, m3) >> sh);
+    g.ir[1] = lim_ir(1, g.mac[1], lm);
+    g.ir[2] = lim_ir(2, g.mac[2], lm);
+    g.ir[3] = lim_ir(3, g.mac[3], lm);
+}
+
+static void rtp(int i, int sf, int last)
+{
+    int sh = sf ? 12 : 0;
+    int64_t x = g.v[i][0], y = g.v[i][1], z = g.v[i][2];
+    int64_t m1 = ((int64_t)g.tr[0] << 12) + g.rt[0][0] * x + g.rt[0][1] * y + g.rt[0][2] * z;
+    int64_t m2 = ((int64_t)g.tr[1] << 12) + g.rt[1][0] * x + g.rt[1][1] * y + g.rt[1][2] * z;
+    int64_t m3 = ((int64_t)g.tr[2] << 12) + g.rt[2][0] * x + g.rt[2][1] * y + g.rt[2][2] * z;
+    uint32_t div;
+    int64_t sxv, syv;
+
+    set_mac_ir(m1, m2, m3, sh, 0);
+    push_sz(lim_sz(mac_check(3, m3) >> 12));
+    div = divide(g.h, g.sz[3]);
+    sxv = (int64_t)g.ofx + g.ir[1] * (int64_t)div;
+    syv = (int64_t)g.ofy + g.ir[2] * (int64_t)div;
+    mac0_check(sxv);
+    mac0_check(syv);
+    push_sxy(lim_sxy(1, sxv >> 16), lim_sxy(2, syv >> 16));
+    if (last)
+    {
+        int64_t m0 = (int64_t)g.dqb + (int64_t)g.dqa * div;
+        mac0_check(m0);
+        g.mac[0] = (int32_t)m0;
+        g.ir[0] = lim_ir0(m0 >> 12);
+    }
+}
+
+static void mvmva(int sf, int mx, int vi, int cv, int lm)
+{
+    int sh = sf ? 12 : 0;
+    int16_t (*m)[3];
+    int16_t garbage[3][3];
+    int64_t vx, vy, vz, t[3] = {0, 0, 0};
+
+    switch (mx)
+    {
+        case 0: m = g.rt; break;
+        case 1: m = g.llm; break;
+        case 2: m = g.lcm; break;
+        default:
+            memset(garbage, 0, sizeof(garbage));
+            m = garbage;
+            break;
+    }
+    if (vi == 3)
+    {
+        vx = g.ir[1];
+        vy = g.ir[2];
+        vz = g.ir[3];
+    }
+    else
+    {
+        vx = g.v[vi][0];
+        vy = g.v[vi][1];
+        vz = g.v[vi][2];
+    }
+    switch (cv)
+    {
+        case 0:
+            t[0] = (int64_t)g.tr[0] << 12; t[1] = (int64_t)g.tr[1] << 12; t[2] = (int64_t)g.tr[2] << 12;
+            break;
+        case 1:
+            t[0] = (int64_t)g.bk[0] << 12; t[1] = (int64_t)g.bk[1] << 12; t[2] = (int64_t)g.bk[2] << 12;
+            break;
+        case 2:
+            /* the far-colour vector is broken in hardware: only the last
+             * column takes part */
+            t[0] = (int64_t)g.fc[0] << 12; t[1] = (int64_t)g.fc[1] << 12; t[2] = (int64_t)g.fc[2] << 12;
+            set_mac_ir(m[0][1] * vy + m[0][2] * vz, m[1][1] * vy + m[1][2] * vz, m[2][1] * vy + m[2][2] * vz,
+                       sh, lm);
+            return;
+        default:
+            break;
+    }
+    set_mac_ir(t[0] + m[0][0] * vx + m[0][1] * vy + m[0][2] * vz, t[1] + m[1][0] * vx + m[1][1] * vy + m[1][2] * vz,
+               t[2] + m[2][0] * vx + m[2][1] * vy + m[2][2] * vz, sh, lm);
+}
+
+/* Light the normal V[vi] into IR1..3 (local light, then light colour). */
+static void light(int vi, int sf, int lm)
+{
+    mvmva(sf, 1, vi, 3, lm);
+    mvmva(sf, 2, 3, 1, lm);
+}
+
+/* MAC = colour * IR, then optionally depth-cue towards the far colour. */
+static void color_ir(const uint8_t *c, int sf, int lm, int depth)
+{
+    int sh = sf ? 12 : 0;
+    int64_t m1 = ((int64_t)c[0] * g.ir[1]) << 4;
+    int64_t m2 = ((int64_t)c[1] * g.ir[2]) << 4;
+    int64_t m3 = ((int64_t)c[2] * g.ir[3]) << 4;
+
+    if (depth)
+    {
+        int32_t i1 = lim_ir(1, (((int64_t)g.fc[0] << 12) - m1) >> sh, 0);
+        int32_t i2 = lim_ir(2, (((int64_t)g.fc[1] << 12) - m2) >> sh, 0);
+        int32_t i3 = lim_ir(3, (((int64_t)g.fc[2] << 12) - m3) >> sh, 0);
+        m1 += (int64_t)i1 * g.ir[0];
+        m2 += (int64_t)i2 * g.ir[0];
+        m3 += (int64_t)i3 * g.ir[0];
+    }
+    set_mac_ir(m1, m2, m3, sh, lm);
+    push_color();
+}
+
+/* Depth-cue an already shifted colour MAC (<< 16 of 8-bit). */
+static void depth_cue(int64_t m1, int64_t m2, int64_t m3, int sf, int lm)
+{
+    int sh = sf ? 12 : 0;
+    int32_t i1 = lim_ir(1, (((int64_t)g.fc[0] << 12) - m1) >> sh, 0);
+    int32_t i2 = lim_ir(2, (((int64_t)g.fc[1] << 12) - m2) >> sh, 0);
+    int32_t i3 = lim_ir(3, (((int64_t)g.fc[2] << 12) - m3) >> sh, 0);
+
+    set_mac_ir(m1 + (int64_t)i1 * g.ir[0], m2 + (int64_t)i2 * g.ir[0], m3 + (int64_t)i3 * g.ir[0], sh, lm);
+    push_color();
+}
+
+void psx_gte_op(unsigned long cmd)
+{
+    int sf = (cmd >> 19) & 1;
+    int lm = (cmd >> 10) & 1;
+    int sh = sf ? 12 : 0;
+    int i;
+
+    g.flag = 0;
+    switch (cmd & 0x3F)
+    {
+        case 0x01: /* RTPS */
+            rtp(0, sf, 1);
+            break;
+        case 0x30: /* RTPT */
+            rtp(0, sf, 0);
+            rtp(1, sf, 0);
+            rtp(2, sf, 1);
+            break;
+        case 0x06: /* NCLIP */
+        {
+            int64_t m0 = (int64_t)g.sxy[0][0] * g.sxy[1][1] + (int64_t)g.sxy[1][0] * g.sxy[2][1] +
+                         (int64_t)g.sxy[2][0] * g.sxy[0][1] - (int64_t)g.sxy[0][0] * g.sxy[2][1] -
+                         (int64_t)g.sxy[1][0] * g.sxy[0][1] - (int64_t)g.sxy[2][0] * g.sxy[1][1];
+            mac0_check(m0);
+            g.mac[0] = (int32_t)m0;
+            break;
+        }
+        case 0x0C: /* OP */
+            set_mac_ir((int64_t)g.rt[1][1] * g.ir[3] - (int64_t)g.rt[2][2] * g.ir[2],
+                       (int64_t)g.rt[2][2] * g.ir[1] - (int64_t)g.rt[0][0] * g.ir[3],
+                       (int64_t)g.rt[0][0] * g.ir[2] - (int64_t)g.rt[1][1] * g.ir[1], sh, lm);
+            break;
+        case 0x10: /* DPCS */
+            depth_cue((int64_t)g.rgbc[0] << 16, (int64_t)g.rgbc[1] << 16, (int64_t)g.rgbc[2] << 16, sf, lm);
+            break;
+        case 0x2A: /* DPCT */
+            for (i = 0; i < 3; i++)
+            {
+                depth_cue((int64_t)g.rgb[0][0] << 16, (int64_t)g.rgb[0][1] << 16, (int64_t)g.rgb[0][2] << 16, sf,
+                          lm);
+            }
+            break;
+        case 0x11: /* INTPL */
+            depth_cue((int64_t)g.ir[1] << 12, (int64_t)g.ir[2] << 12, (int64_t)g.ir[3] << 12, sf, lm);
+            break;
+        case 0x12: /* MVMVA */
+            mvmva(sf, (cmd >> 17) & 3, (cmd >> 15) & 3, (cmd >> 13) & 3, lm);
+            break;
+        case 0x13: /* NCDS */
+            light(0, sf, lm);
+            color_ir(g.rgbc, sf, lm, 1);
+            break;
+        case 0x16: /* NCDT */
+            for (i = 0; i < 3; i++)
+            {
+                light(i, sf, lm);
+                color_ir(g.rgbc, sf, lm, 1);
+            }
+            break;
+        case 0x1B: /* NCCS */
+            light(0, sf, lm);
+            color_ir(g.rgbc, sf, lm, 0);
+            break;
+        case 0x3F: /* NCCT */
+            for (i = 0; i < 3; i++)
+            {
+                light(i, sf, lm);
+                color_ir(g.rgbc, sf, lm, 0);
+            }
+            break;
+        case 0x1E: /* NCS */
+            light(0, sf, lm);
+            push_color();
+            break;
+        case 0x20: /* NCT */
+            for (i = 0; i < 3; i++)
+            {
+                light(i, sf, lm);
+                push_color();
+            }
+            break;
+        case 0x1C: /* CC */
+            mvmva(sf, 2, 3, 1, lm);
+            color_ir(g.rgbc, sf, lm, 0);
+            break;
+        case 0x14: /* CDP */
+            mvmva(sf, 2, 3, 1, lm);
+            color_ir(g.rgbc, sf, lm, 1);
+            break;
+        case 0x29: /* DCPL */
+            color_ir(g.rgbc, sf, lm, 1);
+            break;
+        case 0x28: /* SQR */
+            set_mac_ir((int64_t)g.ir[1] * g.ir[1], (int64_t)g.ir[2] * g.ir[2], (int64_t)g.ir[3] * g.ir[3], sh, lm);
+            break;
+        case 0x2D: /* AVSZ3 */
+        {
+            int64_t m0 = (int64_t)g.zsf3 * (g.sz[1] + g.sz[2] + g.sz[3]);
+            mac0_check(m0);
+            g.mac[0] = (int32_t)m0;
+            g.otz = lim_sz(m0 >> 12);
+            break;
+        }
+        case 0x2E: /* AVSZ4 */
+        {
+            int64_t m0 = (int64_t)g.zsf4 * (g.sz[0] + g.sz[1] + g.sz[2] + g.sz[3]);
+            mac0_check(m0);
+            g.mac[0] = (int32_t)m0;
+            g.otz = lim_sz(m0 >> 12);
+            break;
+        }
+        case 0x3D: /* GPF */
+            set_mac_ir((int64_t)g.ir[1] * g.ir[0], (int64_t)g.ir[2] * g.ir[0], (int64_t)g.ir[3] * g.ir[0], sh, lm);
+            push_color();
+            break;
+        case 0x3E: /* GPL */
+            set_mac_ir(((int64_t)g.mac[1] << sh) + (int64_t)g.ir[1] * g.ir[0],
+                       ((int64_t)g.mac[2] << sh) + (int64_t)g.ir[2] * g.ir[0],
+                       ((int64_t)g.mac[3] << sh) + (int64_t)g.ir[3] * g.ir[0], sh, lm);
+            push_color();
+            break;
+        default:
+            psx_log("GTE: unsupported command %08lx\n", cmd);
+            break;
+    }
+    if (g.flag & 0x7F87E000)
+    {
+        g.flag |= 0x80000000;
+    }
+}
+
+/* ---- loads ------------------------------------------------------------------------ */
+
+static void load_v(int i, const void *p)
+{
+    const int16_t *s = (const int16_t *)p;
+    g.v[i][0] = s[0];
+    g.v[i][1] = s[1];
+    g.v[i][2] = s[2];
+}
+
+void psx_gte_ldv0(const void *v) { load_v(0, v); }
+void psx_gte_ldv1(const void *v) { load_v(1, v); }
+void psx_gte_ldv2(const void *v) { load_v(2, v); }
+
+void psx_gte_ldv3(const void *v0, const void *v1, const void *v2)
+{
+    load_v(0, v0);
+    load_v(1, v1);
+    load_v(2, v2);
+}
+
+void psx_gte_ldv3c(const void *v)
+{
+    const int16_t *s = (const int16_t *)v;
+    load_v(0, s);
+    load_v(1, s + 4);
+    load_v(2, s + 8);
+}
+
+void psx_gte_ldv01(const void *v0, const void *v1)
+{
+    load_v(0, v0);
+    load_v(1, v1);
+}
+
+void psx_gte_ldv01c(const void *v)
+{
+    const int16_t *s = (const int16_t *)v;
+    load_v(0, s);
+    load_v(1, s + 4);
+}
+
+/* A VECTOR (32-bit components) into V0, truncated to 16 bits. */
+void psx_gte_llv0(const void *v)
+{
+    const int32_t *l = (const int32_t *)v;
+    g.v[0][0] = (int16_t)l[0];
+    g.v[0][1] = (int16_t)l[1];
+    g.v[0][2] = (int16_t)l[2];
+}
+
+/* A column of a matrix into IR1..3. */
+void psx_gte_ldclmv(const void *m)
+{
+    const int16_t *s = (const int16_t *)m;
+    g.ir[1] = s[0];
+    g.ir[2] = s[3];
+    g.ir[3] = s[6];
+}
+
+void psx_gte_ldsv(const void *v)
+{
+    const int16_t *s = (const int16_t *)v;
+    g.ir[1] = s[0];
+    g.ir[2] = s[1];
+    g.ir[3] = s[2];
+}
+
+void psx_gte_ldlvl(const void *v)
+{
+    const int32_t *l = (const int32_t *)v;
+    g.ir[1] = (int16_t)l[0];
+    g.ir[2] = (int16_t)l[1];
+    g.ir[3] = (int16_t)l[2];
+}
+
+void psx_gte_ldrgb(const void *c)
+{
+    memcpy(g.rgbc, c, 4);
+}
+
+void psx_gte_ldrgb3(const void *c0, const void *c1, const void *c2)
+{
+    memcpy(g.rgb[0], c0, 4);
+    memcpy(g.rgb[1], c1, 4);
+    memcpy(g.rgb[2], c2, 4);
+}
+
+void psx_gte_lddp(long p)
+{
+    g.ir[0] = (int16_t)p;
+}
+
+void psx_gte_ldsxy3(long a, long b, long c)
+{
+    g.sxy[0][0] = (int16_t)a;
+    g.sxy[0][1] = (int16_t)(a >> 16);
+    g.sxy[1][0] = (int16_t)b;
+    g.sxy[1][1] = (int16_t)(b >> 16);
+    g.sxy[2][0] = (int16_t)c;
+    g.sxy[2][1] = (int16_t)(c >> 16);
+}
+
+void psx_gte_ldsz3(long a, long b, long c)
+{
+    g.sz[1] = (uint16_t)a;
+    g.sz[2] = (uint16_t)b;
+    g.sz[3] = (uint16_t)c;
+}
+
+void psx_gte_ldsz4(long a, long b, long c, long d)
+{
+    g.sz[0] = (uint16_t)a;
+    g.sz[1] = (uint16_t)b;
+    g.sz[2] = (uint16_t)c;
+    g.sz[3] = (uint16_t)d;
+}
+
+/* Outer product operands: IR1..3 and the diagonal of the rotation matrix. */
+void psx_gte_ldopv1(const void *v)
+{
+    const int32_t *l = (const int32_t *)v;
+    g.rt[0][0] = (int16_t)l[0];
+    g.rt[1][1] = (int16_t)l[1];
+    g.rt[2][2] = (int16_t)l[2];
+}
+
+void psx_gte_ldopv2(const void *v)
+{
+    const int32_t *l = (const int32_t *)v;
+    g.ir[1] = (int16_t)l[0];
+    g.ir[2] = (int16_t)l[1];
+    g.ir[3] = (int16_t)l[2];
+}
+
+void psx_gte_ldtr(long x, long y, long z)
+{
+    g.tr[0] = x;
+    g.tr[1] = y;
+    g.tr[2] = z;
+}
+
+static void load_matrix(int16_t m[3][3], const void *src)
+{
+    memcpy(m, ((const MATRIX *)src)->m, sizeof(int16_t) * 9);
+}
+
+void psx_gte_SetRotMatrix(const void *m) { load_matrix(g.rt, m); }
+void psx_gte_SetLightMatrix(const void *m) { load_matrix(g.llm, m); }
+void psx_gte_SetColorMatrix(const void *m) { load_matrix(g.lcm, m); }
+
+void psx_gte_SetTransMatrix(const void *m)
+{
+    const MATRIX *x = (const MATRIX *)m;
+    g.tr[0] = x->t[0];
+    g.tr[1] = x->t[1];
+    g.tr[2] = x->t[2];
+}
+
+void psx_gte_SetTransVector(const void *v)
+{
+    const int32_t *l = (const int32_t *)v;
+    g.tr[0] = l[0];
+    g.tr[1] = l[1];
+    g.tr[2] = l[2];
+}
+
+void psx_gte_SetBackColor(long r, long gr, long b)
+{
+    g.bk[0] = r << 4;
+    g.bk[1] = gr << 4;
+    g.bk[2] = b << 4;
+}
+
+void psx_gte_SetFarColor(long r, long gr, long b)
+{
+    g.fc[0] = r << 4;
+    g.fc[1] = gr << 4;
+    g.fc[2] = b << 4;
+}
+
+void psx_gte_SetGeomOffset(long x, long y)
+{
+    g.ofx = x << 16;
+    g.ofy = y << 16;
+}
+
+void psx_gte_SetGeomScreen(long h)
+{
+    g.h = (uint16_t)h;
+}
+
+/* ---- stores --------------------------------------------------------------------------- */
+
+static uint32_t sxy_word(int i)
+{
+    return ((uint32_t)(uint16_t)g.sxy[i][1] << 16) | (uint16_t)g.sxy[i][0];
+}
+
+void psx_gte_stsxy(void *p) { *(uint32_t *)p = sxy_word(2); }
+void psx_gte_stsxy0(void *p) { *(uint32_t *)p = sxy_word(0); }
+void psx_gte_stsxy1(void *p) { *(uint32_t *)p = sxy_word(1); }
+void psx_gte_stsxy2(void *p) { *(uint32_t *)p = sxy_word(2); }
+
+void psx_gte_stsxy3(void *a, void *b, void *c)
+{
+    *(uint32_t *)a = sxy_word(0);
+    *(uint32_t *)b = sxy_word(1);
+    *(uint32_t *)c = sxy_word(2);
+}
+
+void psx_gte_stsxy3c(void *p)
+{
+    uint32_t *l = (uint32_t *)p;
+    l[0] = sxy_word(0);
+    l[1] = sxy_word(1);
+    l[2] = sxy_word(2);
+}
+
+/* SXY0..2 into a primitive: the first at byte `first`, then every `stride`. */
+void psx_gte_stsxy3_stride(void *prim, int first, int stride)
+{
+    uint8_t *b = (uint8_t *)prim + first;
+    *(uint32_t *)b = sxy_word(0);
+    *(uint32_t *)(b + stride) = sxy_word(1);
+    *(uint32_t *)(b + 2 * stride) = sxy_word(2);
+}
+
+void psx_gte_stsz(void *p) { *(int32_t *)p = g.sz[3]; }
+
+void psx_gte_stsz3(void *a, void *b, void *c)
+{
+    *(int32_t *)a = g.sz[1];
+    *(int32_t *)b = g.sz[2];
+    *(int32_t *)c = g.sz[3];
+}
+
+void psx_gte_stsz4(void *a, void *b, void *c, void *d)
+{
+    *(int32_t *)a = g.sz[0];
+    *(int32_t *)b = g.sz[1];
+    *(int32_t *)c = g.sz[2];
+    *(int32_t *)d = g.sz[3];
+}
+
+void psx_gte_stsz3c(void *p)
+{
+    int32_t *l = (int32_t *)p;
+    l[0] = g.sz[1];
+    l[1] = g.sz[2];
+    l[2] = g.sz[3];
+}
+
+void psx_gte_stsz4c(void *p)
+{
+    int32_t *l = (int32_t *)p;
+    l[0] = g.sz[0];
+    l[1] = g.sz[1];
+    l[2] = g.sz[2];
+    l[3] = g.sz[3];
+}
+
+void psx_gte_stotz(void *p) { *(int32_t *)p = g.otz; }
+void psx_gte_stopz(void *p) { *(int32_t *)p = g.mac[0]; }
+void psx_gte_stdp(void *p) { *(int32_t *)p = g.ir[0]; }
+void psx_gte_stflg(void *p) { *(uint32_t *)p = g.flag; }
+
+void psx_gte_stsv(void *v)
+{
+    int16_t *s = (int16_t *)v;
+    s[0] = (int16_t)g.ir[1];
+    s[1] = (int16_t)g.ir[2];
+    s[2] = (int16_t)g.ir[3];
+}
+
+void psx_gte_stlvnl(void *v)
+{
+    int32_t *l = (int32_t *)v;
+    l[0] = g.mac[1];
+    l[1] = g.mac[2];
+    l[2] = g.mac[3];
+}
+
+void psx_gte_stlvl(void *v)
+{
+    int32_t *l = (int32_t *)v;
+    l[0] = g.ir[1];
+    l[1] = g.ir[2];
+    l[2] = g.ir[3];
+}
+
+void psx_gte_stclmv(void *m)
+{
+    int16_t *s = (int16_t *)m;
+    s[0] = (int16_t)g.ir[1];
+    s[3] = (int16_t)g.ir[2];
+    s[6] = (int16_t)g.ir[3];
+}
+
+void psx_gte_strgb(void *c) { memcpy(c, g.rgb[2], 4); }
+
+void psx_gte_strgb3(void *a, void *b, void *c)
+{
+    memcpy(a, g.rgb[0], 4);
+    memcpy(b, g.rgb[1], 4);
+    memcpy(c, g.rgb[2], 4);
+}
+
+void psx_gte_stir(void *a, void *b, void *c)
+{
+    *(int32_t *)a = g.ir[1];
+    *(int32_t *)b = g.ir[2];
+    *(int32_t *)c = g.ir[3];
+}
+
+/* ---- state for libgte.c ---------------------------------------------------------------- */
+
+void psx_gte_init(void)
+{
+    memset(&g, 0, sizeof(g));
+    init_unr();
+    g.zsf3 = 0x155;
+    g.zsf4 = 0x100;
+    g.h = 1000;
+    g.dqa = -0x1062;
+    g.dqb = 0x1400000;
+}
+
+void psx_gte_get_rot(MATRIX *m)
+{
+    memcpy(m->m, g.rt, sizeof(g.rt));
+    m->t[0] = g.tr[0];
+    m->t[1] = g.tr[1];
+    m->t[2] = g.tr[2];
+}
+
+void psx_gte_set_rot_trans(const MATRIX *m)
+{
+    memcpy(g.rt, m->m, sizeof(g.rt));
+    g.tr[0] = m->t[0];
+    g.tr[1] = m->t[1];
+    g.tr[2] = m->t[2];
+}
