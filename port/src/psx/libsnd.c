@@ -904,7 +904,7 @@ void SsSepPlay(short n, short s, char play_mode, short l_count)
     {
         return;
     }
-    psx_log("snd: play %d/%d loops %d\n", n, s, l_count);
+    psx_log("snd: play %d/%d loops %d at vblank %u, volume %d/%d\n", n, s, l_count, (unsigned)psx_vblank_count, t->vol_l, t->vol_r);
     track_voices_off(n * MAX_TRACKS + s, -1);
     track_rewind(t);
     t->starts++;

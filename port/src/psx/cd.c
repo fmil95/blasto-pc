@@ -122,6 +122,7 @@ static double cmd_done_time;
 static u_char cmd_result[8];
 
 static volatile int streaming; /* 0, CdlReadN or CdlReadS */
+static int st_active;          /* CdRead2: video sectors go to St* */
 static int stream_lba;
 static double next_sector_time;
 static uint8_t sector[RAW_SIZE];
@@ -140,6 +141,7 @@ void psx_cd_reset(void)
     streaming = 0;
     read_busy = 0;
     sector_ready = 0;
+    st_active = 0;
 }
 
 static u_char drive_status(void)
@@ -239,6 +241,9 @@ static int xa_sector(const uint8_t *raw)
     return 1;
 }
 
+static void st_sector(const uint8_t *raw);
+static int is_str_sector(const uint8_t *raw);
+
 /* ---- interrupts --------------------------------------------------------- */
 
 int psx_cd_irq_pending(void)
@@ -299,6 +304,11 @@ void psx_cd_irq(void)
         memcpy(&last_pos, &sector[12], 4);
         if (xa_sector(sector))
         {
+            continue;
+        }
+        if (st_active && is_str_sector(sector))
+        {
+            st_sector(sector);
             continue;
         }
         sector_off = 0;
@@ -719,37 +729,196 @@ int CdMix(CdlATV *vol)
     return 1;
 }
 
-/* ---- movie streaming (St*) --------------------------------------------------------
- * Not implemented yet: the stream reports no data, so the movie player gives
- * up after its retries and returns. A native STR reader goes here. */
+/* ---- movie streaming (St*) --------------------------------------------------
+ * CdRead2 starts a stream: video sectors (STR, id 0x0160) are assembled
+ * into whole frames here instead of reaching the game's ring buffer, XA
+ * sectors go to the sound as usual. StGetNext hands out the oldest whole
+ * frame, StFreeRing gives its slot back. When every slot is full, new
+ * frames are dropped, as an overflowing ring did. */
 
+#define ST_SLOTS     4
+#define ST_SECTORS   32
+#define ST_PAYLOAD   2016
+
+typedef struct
+{
+    int state; /* 0 free, 1 filling, 2 ready, 3 handed out */
+    uint32_t seq;
+    StHEADER header;
+    int got;
+    uint8_t data[ST_SECTORS * ST_PAYLOAD + 64];
+} StSlot;
+
+static StSlot st_slots[ST_SLOTS];
+static uint32_t st_seq;
+static int st_filling = -1;
+static u_long st_end_frame;
 static void (*stream_cb)(void);
+
+static void st_clear(void)
+{
+    int i;
+
+    for (i = 0; i < ST_SLOTS; i++)
+    {
+        st_slots[i].state = 0;
+    }
+    st_filling = -1;
+}
+
+/* Hardware thread: a video sector arrived. */
+static void st_sector(const uint8_t *raw)
+{
+    const StHEADER *h = (const StHEADER *)(raw + 24);
+    StSlot *slot;
+    int i;
+
+    if (h->secCount == 0)
+    {
+        if (st_filling >= 0)
+        {
+            st_slots[st_filling].state = 0; /* incomplete frame */
+        }
+        st_filling = -1;
+        for (i = 0; i < ST_SLOTS; i++)
+        {
+            if (st_slots[i].state == 0)
+            {
+                st_filling = i;
+                break;
+            }
+        }
+        if (st_filling < 0)
+        {
+            return; /* ring full: the frame is lost */
+        }
+        slot = &st_slots[st_filling];
+        slot->state = 1;
+        slot->header = *h;
+        slot->got = 0;
+        memset(slot->data, 0, sizeof(slot->data));
+    }
+    if (st_filling < 0)
+    {
+        return;
+    }
+    slot = &st_slots[st_filling];
+    if (h->frameCount != slot->header.frameCount || h->secCount >= ST_SECTORS)
+    {
+        return;
+    }
+    memcpy(slot->data + h->secCount * ST_PAYLOAD, raw + 24 + 32, ST_PAYLOAD);
+    slot->got++;
+    if (slot->got >= h->nSectors)
+    {
+        slot->state = 2;
+        slot->seq = st_seq++;
+        st_filling = -1;
+        if (stream_cb != NULL)
+        {
+            stream_cb();
+        }
+    }
+}
+
+static int is_str_sector(const uint8_t *raw)
+{
+    return raw[24] == 0x60 && raw[25] == 0x01 && raw[27] == 0x80;
+}
+
+int psx_st_frame_info(const void *bs, int *blocks, uint32_t *bytes)
+{
+    int i;
+
+    for (i = 0; i < ST_SLOTS; i++)
+    {
+        StSlot *s = &st_slots[i];
+        if ((const uint8_t *)bs == s->data)
+        {
+            *blocks = ((s->header.width + 15) / 16) * ((s->header.height + 15) / 16);
+            *bytes = sizeof(s->data);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 void StSetRing(u_long *ring_addr, u_long ring_size)
 {
+    st_clear();
 }
 
 void StClearRing(void)
 {
+    st_clear();
 }
 
 void StUnSetRing(void)
 {
+    st_active = 0;
+    st_clear();
 }
 
 void StSetStream(u_long mode, u_long start_frame, u_long end_frame, void (*func1)(), void (*func2)())
 {
     stream_cb = (void (*)(void))func1;
+    st_end_frame = end_frame;
+    st_clear();
+}
+
+int CdRead2(long mode)
+{
+    psx_log("cd: stream from %d at vblank %u\n", target_lba, (unsigned)psx_vblank_count);
+    drive_mode = mode & 0xFF;
+    st_active = (mode & CdlModeStream) != 0;
+    stream_lba = target_lba;
+    if (!streaming)
+    {
+        xa_reset();
+    }
+    streaming = CdlReadS;
+    sector_ready = 0;
+    next_sector_time = psx_time() + 0.005;
+    psx_irq_raise();
+    return 1;
+}
+
+/* Returns 0 and the oldest whole frame, or 1 if there is none yet. */
+u_long StGetNext(u_long **addr, u_long **header)
+{
+    int i, best = -1;
+
+    psx_safe_point();
+    for (i = 0; i < ST_SLOTS; i++)
+    {
+        if (st_slots[i].state == 2 && (best < 0 || (int32_t)(st_slots[i].seq - st_slots[best].seq) < 0))
+        {
+            best = i;
+        }
+    }
+    if (best < 0)
+    {
+        return 1;
+    }
+    st_slots[best].state = 3;
+    *addr = (u_long *)st_slots[best].data;
+    *header = (u_long *)&st_slots[best].header;
+    return 0;
 }
 
 u_long StFreeRing(u_long *base)
 {
-    return 0;
-}
+    int i;
 
-u_long StGetNext(u_long **addr, u_long **header)
-{
-    return 1; /* no frame */
+    for (i = 0; i < ST_SLOTS; i++)
+    {
+        if ((u_long *)st_slots[i].data == base)
+        {
+            st_slots[i].state = 0;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 void StSetMask(u_long mask, u_long start, u_long end)
@@ -758,10 +927,4 @@ void StSetMask(u_long mask, u_long start, u_long end)
 
 void StCdInterrupt(void)
 {
-}
-
-int CdRead2(long mode)
-{
-    drive_mode = mode & 0xFF;
-    return 1;
 }
