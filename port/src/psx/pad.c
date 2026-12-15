@@ -6,6 +6,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <xinput.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "psx_internal.h"
 
@@ -104,6 +106,65 @@ static unsigned xinput_buttons(int index, int *connected)
     return b;
 }
 
+/* Scripted input for testing: BLASTO_INPUT="900+10=START,1500+5=CROSS"
+ * holds START on pad 1 from vertical blank 900 for 10 blanks, and so on. */
+static const struct
+{
+    const char *name;
+    unsigned bit;
+} button_names[] = {
+    {"SELECT", PAD_SELECT}, {"START", PAD_START},       {"UP", PAD_UP},         {"RIGHT", PAD_RIGHT},
+    {"DOWN", PAD_DOWN},     {"LEFT", PAD_LEFT},         {"L2", PAD_L2},         {"R2", PAD_R2},
+    {"L1", PAD_L1},         {"R1", PAD_R1},             {"TRIANGLE", PAD_TRIANGLE}, {"CIRCLE", PAD_CIRCLE},
+    {"CROSS", PAD_CROSS},   {"SQUARE", PAD_SQUARE},
+};
+
+static unsigned scripted_buttons(void)
+{
+    static const char *script;
+    static int loaded;
+    const char *p;
+    unsigned bits = 0;
+
+    if (!loaded)
+    {
+        loaded = 1;
+        script = getenv("BLASTO_INPUT");
+    }
+    for (p = script; p != NULL && *p != 0;)
+    {
+        char *end;
+        unsigned long at = strtoul(p, &end, 10), len = 1;
+        size_t n;
+        int i;
+
+        if (*end == '+')
+        {
+            len = strtoul(end + 1, &end, 10);
+        }
+        if (*end != '=')
+        {
+            break;
+        }
+        p = end + 1;
+        n = strcspn(p, ",");
+        for (i = 0; i < (int)(sizeof(button_names) / sizeof(button_names[0])); i++)
+        {
+            if (strlen(button_names[i].name) == n && _strnicmp(p, button_names[i].name, n) == 0 &&
+                psx_vblank_count >= at && psx_vblank_count < at + len)
+            {
+                bits |= button_names[i].bit;
+            }
+        }
+        p += n;
+        if (*p == ',')
+        {
+            p++;
+        }
+    }
+    return bits;
+}
+
 /* Hardware thread, each vertical blank. */
 void psx_pad_vblank(void)
 {
@@ -126,7 +187,7 @@ void psx_pad_vblank(void)
         bits = xinput_buttons(port, &connected);
         if (port == 0)
         {
-            bits |= keys;
+            bits |= keys | scripted_buttons();
             connected = 1;
         }
         if (!connected)
