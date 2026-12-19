@@ -192,7 +192,6 @@ void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1
     int64_t area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
     int minx, maxx, miny, maxy, x, y;
     int bias0, bias1, bias2;
-    double inv;
 
     if (area == 0)
     {
@@ -226,8 +225,6 @@ void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1
     bias0 = is_top_left(b->x, b->y, c->x, c->y) ? 0 : -1;
     bias1 = is_top_left(c->x, c->y, a->x, a->y) ? 0 : -1;
     bias2 = is_top_left(a->x, a->y, b->x, b->y) ? 0 : -1;
-    inv = 1.0 / (double)area;
-
     for (y = miny; y <= maxy; y++)
     {
         for (x = minx; x <= maxx; x++)
@@ -235,21 +232,21 @@ void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1
             int64_t w0 = edge(b->x, b->y, c->x, c->y, x, y);
             int64_t w1 = edge(c->x, c->y, a->x, a->y, x, y);
             int64_t w2 = edge(a->x, a->y, b->x, b->y, x, y);
-            double f0, f1, f2;
             int r, g, bl, u = 0, v = 0;
 
             if (w0 + bias0 < 0 || w1 + bias1 < 0 || w2 + bias2 < 0)
             {
                 continue;
             }
-            f0 = (double)w0 * inv;
-            f1 = (double)w1 * inv;
-            f2 = (double)w2 * inv;
+            /* The weights are exact integers summing to area: interpolate in
+             * integers, so a pixel on an edge gets that edge's value exactly
+             * (in floating point a v of 128 came out as 127.99..., one texel
+             * row above the image). */
             if (s->gouraud)
             {
-                r = (int)(a->r * f0 + b->r * f1 + c->r * f2);
-                g = (int)(a->g * f0 + b->g * f1 + c->g * f2);
-                bl = (int)(a->b * f0 + b->b * f1 + c->b * f2);
+                r = (int)((a->r * w0 + b->r * w1 + c->r * w2) / area);
+                g = (int)((a->g * w0 + b->g * w1 + c->g * w2) / area);
+                bl = (int)((a->b * w0 + b->b * w1 + c->b * w2) / area);
             }
             else
             {
@@ -259,8 +256,8 @@ void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1
             }
             if (s->textured)
             {
-                u = (int)(a->u * f0 + b->u * f1 + c->u * f2);
-                v = (int)(a->v * f0 + b->v * f1 + c->v * f2);
+                u = (int)((a->u * w0 + b->u * w1 + c->u * w2) / area);
+                v = (int)((a->v * w0 + b->v * w1 + c->v * w2) / area);
             }
             plot(s, x, y, r, g, bl, u, v);
         }
