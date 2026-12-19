@@ -25,6 +25,8 @@
 extern volatile uint32_t psx_vblank_count;
 /* Seconds since start (high-resolution clock). */
 double psx_time(void);
+void psx_gpu_frame_drawn(void); /* libgpu.c: drawing after a switch is done */
+int psx_gpu_switch_drawing(void); /* libgpu.c: the game is drawing the frame it switched to */
 void psx_display_switched(void); /* platform.c: PutDispEnv switched the display */
 
 /* trace.c: the performance tracer (trace=1) */

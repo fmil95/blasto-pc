@@ -58,6 +58,7 @@ int VSync(int mode)
         psx_safe_point();
         return 0;
     }
+    psx_gpu_frame_drawn(); /* waiting: the frame is drawn */
     if (mode == 0)
     {
         target = psx_vblank_count + 1;

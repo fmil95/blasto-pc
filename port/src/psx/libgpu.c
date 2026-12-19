@@ -24,7 +24,26 @@ static int disp_on;
  * it finished and then draws into the other buffer; the front end switches
  * to the buffer it is about to draw (a PS1 finishes that within the blank),
  * so showing it at the switch itself would show it half drawn. */
-static int disp_switch_pending;
+static volatile int disp_switch_pending;
+static double disp_switch_time;
+
+/* The game finished drawing after a switch (DrawOTag), or waits for the
+ * vertical blank (VSync), so it has drawn what it meant to: show it. */
+void psx_gpu_frame_drawn(void)
+{
+    if (disp_switch_pending)
+    {
+        disp_switch_pending = 0;
+        psx_display_switched();
+    }
+}
+
+/* Nonzero while the game is drawing the frame it just switched to; not
+ * after 20 ms, as a switch with no drawing after it (movies) never ends. */
+int psx_gpu_switch_drawing(void)
+{
+    return disp_switch_pending && psx_time() - disp_switch_time < 0.020;
+}
 static void (*drawsync_cb)(void);
 static volatile int drawsync_pending;
 
@@ -399,11 +418,7 @@ void DrawOTag(u_long *p)
         }
     }
     drawsync_pending = 1;
-    if (disp_switch_pending)
-    {
-        disp_switch_pending = 0;
-        psx_display_switched();
-    }
+    psx_gpu_frame_drawn();
 }
 
 void DrawOTagEnv(u_long *p, DRAWENV *env)
@@ -473,6 +488,7 @@ DRAWENV *GetDrawEnv(DRAWENV *env)
 DISPENV *PutDispEnv(DISPENV *env)
 {
     disp = *env;
+    disp_switch_time = psx_time();
     disp_switch_pending = 1; /* shown after the frame's drawing (DrawOTag) */
     if (psx_trace_on)
     {

@@ -813,7 +813,7 @@ static DWORD WINAPI hw_thread(LPVOID unused)
         now = psx_time();
         if (now >= next_vblank)
         {
-            if (present_due)
+            if (present_due && !psx_gpu_switch_drawing())
             {
                 /* the last blank's frame was not shown yet */
                 if (psx_trace_on)
@@ -841,8 +841,9 @@ static DWORD WINAPI hw_thread(LPVOID unused)
         }
         /* The game swaps frames right after the vertical blank it waited
          * for: show the new frame then, as the PS1 starts showing it within
-         * that blank, instead of a whole frame later. */
-        if (present_due && (disp_switched || psx_time() >= present_at))
+         * that blank, instead of a whole frame later; never while the game
+         * is still drawing a frame it switched to. */
+        if (present_due && (disp_switched || psx_time() >= present_at) && !psx_gpu_switch_drawing())
         {
             present_due = 0;
             if (psx_trace_on)
