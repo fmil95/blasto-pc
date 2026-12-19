@@ -258,14 +258,14 @@ static void fill_controls(void)
         SendMessageA(renderer_box, CB_ADDSTRING, 0, (LPARAM)renderer_names[i]);
     }
     ini_get("renderer", value, sizeof(value));
-    SendMessageA(renderer_box, CB_SETCURSEL, find_key(renderer_keys, 2, value, 0), 0);
+    SendMessageA(renderer_box, CB_SETCURSEL, find_key(renderer_keys, 2, value, 1), 0); /* default: hardware */
 
     for (i = 0; i < 9; i++)
     {
         SendMessageA(scale_box, CB_ADDSTRING, 0, (LPARAM)scale_names[i]);
     }
     ini_get("scale", value, sizeof(value));
-    SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 0), 0);
+    SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 4), 0); /* default: 4x */
     update_enabled();
 }
 
@@ -279,6 +279,15 @@ static void play(HWND hwnd)
     int m = (int)SendMessageA(resolution_box, CB_GETCURSEL, 0, 0);
     int r = (int)SendMessageA(renderer_box, CB_GETCURSEL, 0, 0);
     int s = (int)SendMessageA(scale_box, CB_GETCURSEL, 0, 0);
+
+    if (r < 0)
+    {
+        r = 1;
+    }
+    if (s < 0)
+    {
+        s = 4;
+    }
 
     if (m < 0 || m >= mode_count)
     {

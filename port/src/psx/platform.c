@@ -120,8 +120,10 @@ enum
 };
 static int display_mode = DISPLAY_WINDOWED;
 static int res_w = 960, res_h = 720, res_hz = 0;
-static int render_hw;    /* renderer=hardware */
-static int render_scale; /* scale=: VRAM resolution for it, 0 = from the screen */
+static int render_hw = 1;    /* renderer=hardware (the default) or software */
+static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the screen */
+static double mouse_speed = 1.0; /* mouse_sensitivity= */
+static int mouse_invert;         /* mouse_invert=1: pushing the mouse forward looks down */
 
 static void load_config(int argc, char **argv)
 {
@@ -198,6 +200,14 @@ static void load_config(int argc, char **argv)
             {
                 render_scale = atoi(line + 6);
             }
+            if (strncmp(line, "mouse_invert=", 13) == 0)
+            {
+                mouse_invert = atoi(line + 13) != 0;
+            }
+            if (strncmp(line, "mouse_sensitivity=", 18) == 0 && atof(line + 18) > 0)
+            {
+                mouse_speed = atof(line + 18);
+            }
             if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
             {
                 strncpy(boot_exe, line + 5, sizeof(boot_exe) - 1);
@@ -272,6 +282,75 @@ static int set_fullscreen_mode(void)
     return display_changed;
 }
 
+/* ---- mouse aiming ---------------------------------------------------------- */
+
+static volatile LONG mouse_dx, mouse_dy; /* raw counts since the last take */
+static double mouse_last_take;
+static int aim_held;                     /* the right button: cursor hidden and kept in */
+
+PSXAPI void psx_mouse_aim(int *yaw, int *pitch)
+{
+    /* view units for one count, at mouse_sensitivity=1 */
+    const double unit = 2.0;
+    LONG dx = InterlockedExchange(&mouse_dx, 0);
+    LONG dy = InterlockedExchange(&mouse_dy, 0);
+    double now = psx_time();
+    int y, p;
+
+    if (now - mouse_last_take > 0.1)
+    {
+        dx = dy = 0; /* movement from before this aim */
+    }
+    mouse_last_take = now;
+    y = (int)(dx * unit * mouse_speed);
+    /* the game's pitch grows as the view tips down, like the pad's inverted
+     * aim; the mouse looks up when pushed forward unless mouse_invert=1 */
+    p = (int)(dy * unit * mouse_speed);
+    if (!mouse_invert)
+    {
+        p = -p;
+    }
+    /* the game turns by up to 0x38 a frame from the pad; keep a flick sane */
+    *yaw = y < -0x100 ? -0x100 : y > 0x100 ? 0x100 : y;
+    *pitch = p < -0x100 ? -0x100 : p > 0x100 ? 0x100 : p;
+}
+
+static void mouse_input(HRAWINPUT h)
+{
+    RAWINPUT ri;
+    UINT size = sizeof(ri);
+
+    if (GetRawInputData(h, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE &&
+        !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+    {
+        InterlockedExchangeAdd(&mouse_dx, ri.data.mouse.lLastX);
+        InterlockedExchangeAdd(&mouse_dy, ri.data.mouse.lLastY);
+    }
+}
+
+/* While aiming, the cursor is hidden and kept inside the window. */
+static void set_aim_held(HWND hwnd, int held)
+{
+    RECT rc;
+
+    if (held == aim_held)
+    {
+        return;
+    }
+    aim_held = held;
+    if (held)
+    {
+        GetClientRect(hwnd, &rc);
+        MapWindowPoints(hwnd, NULL, (POINT *)&rc, 2);
+        ClipCursor(&rc);
+        SetCursor(NULL);
+    }
+    else
+    {
+        ClipCursor(NULL);
+    }
+}
+
 /* A key to pad.c, with left and right Shift and Ctrl told apart. */
 static void pad_key(WPARAM vk, LPARAM lp, int down)
 {
@@ -311,8 +390,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             return 0;
+        case WM_INPUT:
+            mouse_input((HRAWINPUT)lp);
+            break;
         case WM_SETCURSOR:
-            if (display_mode != DISPLAY_WINDOWED && LOWORD(lp) == HTCLIENT)
+            if ((display_mode != DISPLAY_WINDOWED || aim_held) && LOWORD(lp) == HTCLIENT)
             {
                 SetCursor(NULL);
                 return TRUE;
@@ -337,12 +419,20 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_MBUTTONDOWN:
         case WM_RBUTTONDOWN:
             SetCapture(hwnd); /* the release comes here even off the window */
+            if (msg == WM_RBUTTONDOWN)
+            {
+                set_aim_held(hwnd, 1);
+            }
             psx_pad_key(msg == WM_LBUTTONDOWN ? VK_LBUTTON : msg == WM_MBUTTONDOWN ? VK_MBUTTON : VK_RBUTTON, 1);
             return 0;
         case WM_LBUTTONUP:
         case WM_MBUTTONUP:
         case WM_RBUTTONUP:
             psx_pad_key(msg == WM_LBUTTONUP ? VK_LBUTTON : msg == WM_MBUTTONUP ? VK_MBUTTON : VK_RBUTTON, 0);
+            if (msg == WM_RBUTTONUP)
+            {
+                set_aim_held(hwnd, 0);
+            }
             if ((wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0)
             {
                 ReleaseCapture();
@@ -350,6 +440,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case WM_KILLFOCUS:
             psx_pad_release();
+            set_aim_held(hwnd, 0);
             break;
         case WM_PAINT:
         {
@@ -417,6 +508,16 @@ static void create_window(void)
     }
     window = CreateWindowExA(ex, "BlastoPC", "Blasto", style, x, y, rc.right - rc.left, rc.bottom - rc.top, NULL,
                              NULL, wc.hInstance, NULL);
+    {
+        /* raw mouse movement for aiming: counts, not cursor positions */
+        RAWINPUTDEVICE rid;
+
+        rid.usUsagePage = 1; /* generic desktop */
+        rid.usUsage = 2;     /* mouse */
+        rid.dwFlags = 0;
+        rid.hwndTarget = window;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    }
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
 

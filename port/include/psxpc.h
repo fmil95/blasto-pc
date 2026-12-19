@@ -23,4 +23,10 @@ PSXAPI int psx_read_disc_file(const char *name, unsigned int offset, void *dst, 
  * psx_boot_params when the next executable starts. */
 PSXAPI void psx_set_boot_block(void *block);
 
+/* How far the mouse moved since the last call, turned into view angles
+ * (4096 to a full turn) for aiming, in the game's own sense: yaw positive
+ * to the right, pitch as the pad adds it (the pad's aim is inverted). Movement older than a few frames is dropped, so aiming
+ * starts from where the view is. */
+PSXAPI void psx_mouse_aim(int *yaw, int *pitch);
+
 #endif /* PSXPC_H */
