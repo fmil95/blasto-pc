@@ -135,6 +135,7 @@ void psx_audio_start(void);
 
 /* ---- pad.c --------------------------------------------------------------- */
 void psx_pad_key(int vk, int down);
+void psx_pad_release(void);
 
 /* ---- libapi.c (events) ----------------------------------------------------- */
 void psx_events_deliver(unsigned long desc, unsigned long spec);

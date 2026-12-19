@@ -272,6 +272,24 @@ static int set_fullscreen_mode(void)
     return display_changed;
 }
 
+/* A key to pad.c, with left and right Shift and Ctrl told apart. */
+static void pad_key(WPARAM vk, LPARAM lp, int down)
+{
+    if (vk == VK_SHIFT)
+    {
+        /* With both Shifts held, Windows sends no release for the first one
+         * let go: take both from the key state instead. */
+        psx_pad_key(VK_LSHIFT, (GetKeyState(VK_LSHIFT) & 0x8000) != 0);
+        psx_pad_key(VK_RSHIFT, (GetKeyState(VK_RSHIFT) & 0x8000) != 0);
+        return;
+    }
+    if (vk == VK_CONTROL)
+    {
+        vk = (lp & (1 << 24)) ? VK_RCONTROL : VK_LCONTROL; /* extended: the right one */
+    }
+    psx_pad_key((int)vk, down);
+}
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -309,12 +327,30 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 quit(0);
             }
-            psx_pad_key((int)wp, 1);
+            pad_key(wp, lp, 1);
             return 0;
         case WM_KEYUP:
         case WM_SYSKEYUP:
-            psx_pad_key((int)wp, 0);
+            pad_key(wp, lp, 0);
             return 0;
+        case WM_LBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+            SetCapture(hwnd); /* the release comes here even off the window */
+            psx_pad_key(msg == WM_LBUTTONDOWN ? VK_LBUTTON : msg == WM_MBUTTONDOWN ? VK_MBUTTON : VK_RBUTTON, 1);
+            return 0;
+        case WM_LBUTTONUP:
+        case WM_MBUTTONUP:
+        case WM_RBUTTONUP:
+            psx_pad_key(msg == WM_LBUTTONUP ? VK_LBUTTON : msg == WM_MBUTTONUP ? VK_MBUTTON : VK_RBUTTON, 0);
+            if ((wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0)
+            {
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_KILLFOCUS:
+            psx_pad_release();
+            break;
         case WM_PAINT:
         {
             PAINTSTRUCT ps;

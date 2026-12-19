@@ -42,12 +42,26 @@ static const struct
     int vk;
     unsigned bit;
 } keymap[] = {
-    {VK_UP, PAD_UP},         {VK_DOWN, PAD_DOWN},     {VK_LEFT, PAD_LEFT},    {VK_RIGHT, PAD_RIGHT},
-    {VK_RETURN, PAD_START},  {VK_BACK, PAD_SELECT},   {VK_RSHIFT, PAD_SELECT}, {'Z', PAD_CROSS},
-    {'X', PAD_CIRCLE},       {'A', PAD_SQUARE},       {'S', PAD_TRIANGLE},    {'Q', PAD_L1},
-    {'W', PAD_R1},           {'1', PAD_L2},           {'2', PAD_R2},          {VK_SPACE, PAD_CROSS},
-    {VK_ESCAPE, PAD_TRIANGLE},
+    /* platform.c passes left and right Shift/Ctrl apart, and the mouse
+     * buttons as VK_LBUTTON, VK_MBUTTON and VK_RBUTTON */
+    {VK_UP, PAD_UP},          {VK_DOWN, PAD_DOWN},
+    {VK_LEFT, PAD_LEFT},      {VK_RIGHT, PAD_RIGHT},
+    {VK_RETURN, PAD_START},   {VK_BACK, PAD_SELECT},
+    {VK_ESCAPE, PAD_TRIANGLE}, {'S', PAD_TRIANGLE},
+    {VK_SPACE, PAD_CROSS},    /* jump */
+    {VK_LCONTROL, PAD_R1},    /* walk */
+    {VK_LSHIFT, PAD_L2},      /* strafe left */
+    {VK_RSHIFT, PAD_R2},      /* strafe right */
+    {VK_LBUTTON, PAD_SQUARE}, {'A', PAD_SQUARE},  /* shoot */
+    {VK_MBUTTON, PAD_CIRCLE}, {'X', PAD_CIRCLE},  /* special weapon */
+    {VK_RBUTTON, PAD_L1},     {'Q', PAD_L1},      /* aim */
 };
+
+/* Lets go of every key, when the window loses the keyboard. */
+void psx_pad_release(void)
+{
+    keys = 0;
+}
 
 void psx_pad_key(int vk, int down)
 {
