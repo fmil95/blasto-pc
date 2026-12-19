@@ -32,6 +32,99 @@ Script *script;
 /* What NULLSAFE() reads instead of address 0 (blasto.h). */
 u8 pc_null_page[0x1000];
 
+/* log_player=1 in blasto.ini: each game frame, every 32-bit word of the
+ * player's objects and the controller block that changed since the frame
+ * before, and the buttons held, to blasto.log. For finding what moves
+ * Blasto when he should not move. */
+extern u8 *D_800CDC9C; /* the controller block (Pad in actor.c) */
+extern s32 D_800CDE80; /* buttons held */
+
+#define LOG_WORDS 0x140 /* 0x500 bytes of each block */
+
+static void log_block(const char *name, const u8 *p, u32 *prev, u32 frame, int *first)
+{
+    char line[1024];
+    int len = 0;
+    int i;
+
+    for (i = 0; i < LOG_WORDS; i++)
+    {
+        u32 v;
+
+        memcpy(&v, p + i * 4, 4);
+        if (v != prev[i])
+        {
+            if (len > (int)sizeof(line) - 40)
+            {
+                psx_log("%s\n", line);
+                len = 0;
+            }
+            if (len == 0)
+            {
+                len = sprintf(line, "  %s", name);
+            }
+            len += sprintf(line + len, " +%03X %X->%X", i * 4, prev[i], v);
+            prev[i] = v;
+        }
+    }
+    if (len > 0)
+    {
+        if (*first)
+        {
+            *first = 0;
+        }
+        psx_log("%s\n", line);
+    }
+}
+
+void pc_player_log(void)
+{
+    static int enabled = -1;
+    static u32 frame;
+    static const u8 *last[3];
+    static u32 prev[3][LOG_WORDS];
+    static s32 last_buttons = -1;
+    const u8 *blocks[3];
+    static const char *const names[3] = {"pad", "pl54", "pl58"};
+    int first = 1;
+    int k;
+
+    if (enabled < 0)
+    {
+        enabled = psx_setting("log_player", 0) != 0;
+        if (enabled)
+        {
+            psx_log("player log: on (log_player=1)\n");
+        }
+    }
+    if (!enabled || D_800CDC9C == NULL)
+    {
+        return;
+    }
+    frame++;
+    blocks[0] = D_800CDC9C;
+    blocks[1] = *(u8 **)(D_800CDC9C + 0x54);
+    blocks[2] = *(u8 **)(D_800CDC9C + 0x58);
+    psx_log("frame %u buttons %04X%s\n", frame, (unsigned)D_800CDE80 & 0xFFFF,
+            D_800CDE80 != last_buttons ? " (changed)" : "");
+    last_buttons = D_800CDE80;
+    for (k = 0; k < 3; k++)
+    {
+        if (blocks[k] == NULL)
+        {
+            continue;
+        }
+        if (blocks[k] != last[k])
+        {
+            /* a new object: log it whole once */
+            psx_log("  %s is now at %p\n", names[k], (const void *)blocks[k]);
+            memset(prev[k], 0, sizeof(prev[k]));
+            last[k] = blocks[k];
+        }
+        log_block(names[k], blocks[k], prev[k], frame, &first);
+    }
+}
+
 /* memset (src/blasto/memset.s). */
 void *func_800A67A4(void *dst, s32 c, u32 size)
 {

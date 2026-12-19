@@ -29,4 +29,7 @@ PSXAPI void psx_set_boot_block(void *block);
  * starts from where the view is. */
 PSXAPI void psx_mouse_aim(int *yaw, int *pitch);
 
+/* The number after `key=` in blasto.ini, or `fallback`. */
+PSXAPI int psx_setting(const char *key, int fallback);
+
 #endif /* PSXPC_H */

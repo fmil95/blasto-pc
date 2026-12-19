@@ -282,6 +282,31 @@ static int set_fullscreen_mode(void)
     return display_changed;
 }
 
+PSXAPI int psx_setting(const char *key, int fallback)
+{
+    char path[MAX_PATH];
+    char line[1024];
+    size_t n = strlen(key);
+    int value = fallback;
+    FILE *f;
+
+    snprintf(path, sizeof(path), "%sblasto.ini", base_dir);
+    f = fopen(path, "r");
+    if (f == NULL)
+    {
+        return fallback;
+    }
+    while (fgets(line, sizeof(line), f) != NULL)
+    {
+        if (strncmp(line, key, n) == 0 && line[n] == '=')
+        {
+            value = atoi(line + n + 1);
+        }
+    }
+    fclose(f);
+    return value;
+}
+
 /* ---- mouse aiming ---------------------------------------------------------- */
 
 static volatile LONG mouse_dx, mouse_dy; /* raw counts since the last take */
