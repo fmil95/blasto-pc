@@ -1,11 +1,10 @@
 /*
  * render_soft.c: software renderer into a 1024x512 15-bit VRAM.
  *
- * The stopgap backend of the renderer interface in psx_internal.h: it
- * follows the PS1's drawing rules (texture pages and CLUTs, modulation,
- * semi-transparency modes, mask bit, top-left fill convention) so it can
- * be checked against an emulator, and will be replaced by a GPU backend
- * that keeps VRAM as a texture.
+ * One backend of the renderer interface in psx_internal.h (render.c picks
+ * it, or render_d3d11.c): it follows the PS1's drawing rules (texture pages
+ * and CLUTs, modulation, semi-transparency modes, mask bit, top-left fill
+ * convention) exactly, at the PS1's own resolution.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -14,17 +13,12 @@
 
 static uint16_t vram[1024 * 512];
 
-void render_init(void)
+void soft_init(void)
 {
     memset(vram, 0, sizeof(vram));
 }
 
-uint16_t *render_vram(void)
-{
-    return vram;
-}
-
-void render_fill(int x, int y, int w, int h, uint16_t color)
+void soft_fill(int x, int y, int w, int h, uint16_t color)
 {
     int i, j;
 
@@ -186,7 +180,7 @@ static int is_top_left(int ax, int ay, int bx, int by)
     return (ay == by && bx > ax) || (by < ay);
 }
 
-void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2)
+void soft_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2)
 {
     const GpuVertex *a = v0, *b = v1, *c = v2;
     int64_t area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
@@ -266,7 +260,7 @@ void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1
 
 /* ---- rectangles ---------------------------------------------------------------- */
 
-void render_rect(const GpuState *s, int x, int y, int w, int h, const GpuVertex *c)
+void soft_rect(const GpuState *s, int x, int y, int w, int h, const GpuVertex *c)
 {
     int i, j;
 
@@ -291,7 +285,7 @@ void render_rect(const GpuState *s, int x, int y, int w, int h, const GpuVertex 
 
 /* ---- lines ----------------------------------------------------------------------- */
 
-void render_line(const GpuState *s, const GpuVertex *a, const GpuVertex *b)
+void soft_line(const GpuState *s, const GpuVertex *a, const GpuVertex *b)
 {
     int dx = abs(b->x - a->x), dy = abs(b->y - a->y);
     int n = dx > dy ? dx : dy;
@@ -321,13 +315,13 @@ void render_line(const GpuState *s, const GpuVertex *a, const GpuVertex *b)
 
 /* ---- scan-out ----------------------------------------------------------------------- */
 
-void render_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24)
+void render_convert(const uint16_t *src, uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24)
 {
     int i, j;
 
     for (j = 0; j < h; j++)
     {
-        const uint16_t *row = &vram[((y + j) & 511) * 1024];
+        const uint16_t *row = &src[((y + j) & 511) * 1024];
         uint32_t *out = &dst[j * dst_pitch];
         if (rgb24)
         {
@@ -350,4 +344,50 @@ void render_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, in
             }
         }
     }
+}
+
+void soft_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24)
+{
+    render_convert(vram, dst, dst_pitch, x, y, w, h, rgb24);
+}
+
+/* ---- transfers ---------------------------------------------------------------------- */
+
+void soft_load(int x, int y, int w, int h, const uint16_t *src)
+{
+    int i, j;
+
+    for (j = 0; j < h; j++)
+    {
+        for (i = 0; i < w; i++)
+        {
+            vram[((y + j) & 511) * 1024 + ((x + i) & 1023)] = *src++;
+        }
+    }
+}
+
+void soft_store(int x, int y, int w, int h, uint16_t *dst)
+{
+    int i, j;
+
+    for (j = 0; j < h; j++)
+    {
+        for (i = 0; i < w; i++)
+        {
+            *dst++ = vram[((y + j) & 511) * 1024 + ((x + i) & 1023)];
+        }
+    }
+}
+
+void soft_move(int sx, int sy, int dx, int dy, int w, int h)
+{
+    uint16_t *tmp = (uint16_t *)malloc((size_t)w * h * 2);
+
+    if (tmp == NULL)
+    {
+        return;
+    }
+    soft_store(sx, sy, w, h, tmp);
+    soft_load(dx, dy, w, h, tmp);
+    free(tmp);
 }

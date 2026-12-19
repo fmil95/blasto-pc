@@ -490,6 +490,22 @@ int psx_gpu_scanout(uint32_t *dst, int *w, int *h)
     return 1;
 }
 
+int psx_gpu_display(int *x, int *y, int *w, int *h, int *rgb24)
+{
+    DISPENV d = disp;
+
+    if (!disp_on || d.disp.w <= 0 || d.disp.h <= 0)
+    {
+        return 0;
+    }
+    *x = d.disp.x & 1023;
+    *y = d.disp.y & 511;
+    *w = d.disp.w > 640 ? 640 : d.disp.w;
+    *h = d.disp.h > 512 ? 512 : d.disp.h;
+    *rgb24 = d.isrgb24;
+    return 1;
+}
+
 int psx_gpu_irq_pending(void)
 {
     return drawsync_pending && drawsync_cb != NULL;
@@ -553,12 +569,6 @@ int DrawSync(int mode)
 
 /* ---- VRAM transfers ------------------------------------------------------------ */
 
-static void clip_rect(int *x, int *y)
-{
-    *x &= 1023;
-    *y &= 511;
-}
-
 int ClearImage(RECT *rect, u_char r, u_char g, u_char b)
 {
     render_fill(rect->x, rect->y, rect->w, rect->h, (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)));
@@ -573,18 +583,9 @@ int ClearImage2(RECT *rect, u_char r, u_char g, u_char b)
 
 int LoadImage(RECT *rect, u_long *p)
 {
-    uint16_t *vram = render_vram();
-    const uint16_t *src = (const uint16_t *)p;
-    int x, y;
-
-    for (y = 0; y < rect->h; y++)
+    if (rect->w > 0 && rect->h > 0)
     {
-        for (x = 0; x < rect->w; x++)
-        {
-            int vx = rect->x + x, vy = rect->y + y;
-            clip_rect(&vx, &vy);
-            vram[vy * 1024 + vx] = *src++;
-        }
+        render_load(rect->x & 1023, rect->y & 511, rect->w, rect->h, (const uint16_t *)p);
     }
     drawsync_pending = 1;
     return 0;
@@ -592,18 +593,9 @@ int LoadImage(RECT *rect, u_long *p)
 
 int StoreImage(RECT *rect, u_long *p)
 {
-    uint16_t *vram = render_vram();
-    uint16_t *dst = (uint16_t *)p;
-    int x, y;
-
-    for (y = 0; y < rect->h; y++)
+    if (rect->w > 0 && rect->h > 0)
     {
-        for (x = 0; x < rect->w; x++)
-        {
-            int vx = rect->x + x, vy = rect->y + y;
-            clip_rect(&vx, &vy);
-            *dst++ = vram[vy * 1024 + vx];
-        }
+        render_store(rect->x & 1023, rect->y & 511, rect->w, rect->h, (uint16_t *)p);
     }
     drawsync_pending = 1;
     return 0;
@@ -611,30 +603,10 @@ int StoreImage(RECT *rect, u_long *p)
 
 int MoveImage(RECT *rect, int x, int y)
 {
-    uint16_t *vram = render_vram();
-    uint16_t *tmp;
-    int i, j;
-
-    if (rect->w <= 0 || rect->h <= 0)
+    if (rect->w > 0 && rect->h > 0)
     {
-        return 0;
+        render_move(rect->x & 1023, rect->y & 511, x & 1023, y & 511, rect->w, rect->h);
     }
-    tmp = (uint16_t *)malloc(rect->w * rect->h * 2);
-    for (j = 0; j < rect->h; j++)
-    {
-        for (i = 0; i < rect->w; i++)
-        {
-            tmp[j * rect->w + i] = vram[((rect->y + j) & 511) * 1024 + ((rect->x + i) & 1023)];
-        }
-    }
-    for (j = 0; j < rect->h; j++)
-    {
-        for (i = 0; i < rect->w; i++)
-        {
-            vram[((y + j) & 511) * 1024 + ((x + i) & 1023)] = tmp[j * rect->w + i];
-        }
-    }
-    free(tmp);
     drawsync_pending = 1;
     return 0;
 }

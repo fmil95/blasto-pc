@@ -120,6 +120,8 @@ enum
 };
 static int display_mode = DISPLAY_WINDOWED;
 static int res_w = 960, res_h = 720, res_hz = 0;
+static int render_hw;    /* renderer=hardware */
+static int render_scale; /* scale=: VRAM resolution for it, 0 = from the screen */
 
 static void load_config(int argc, char **argv)
 {
@@ -188,9 +190,13 @@ static void load_config(int argc, char **argv)
                     res_hz = hz;
                 }
             }
-            if (strncmp(line, "renderer=", 9) == 0 && _stricmp(line + 9, "hardware") == 0)
+            if (strncmp(line, "renderer=", 9) == 0)
             {
-                psx_log("renderer: the hardware renderer is not implemented yet; using software\n");
+                render_hw = _stricmp(line + 9, "hardware") == 0;
+            }
+            if (strncmp(line, "scale=", 6) == 0)
+            {
+                render_scale = atoi(line + 6);
             }
             if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
             {
@@ -313,7 +319,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
-            paint(dc);
+            if (!render_is_hardware())
+            {
+                paint(dc); /* the hardware renderer presents at each vblank */
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -439,6 +448,20 @@ static void present(void)
     HDC dc;
     int w, h;
 
+    if (render_is_hardware())
+    {
+        int x, y, rgb24;
+        int on = psx_gpu_display(&x, &y, &w, &h, &rgb24);
+
+        render_present(window, on, x, y, w, h, rgb24);
+        if (dump_frames > 0 && psx_vblank_count % dump_frames == 0 && psx_gpu_scanout(frame_pixels, &w, &h))
+        {
+            frame_w = w;
+            frame_h = h;
+            dump_frame();
+        }
+        return;
+    }
     if (psx_gpu_scanout(frame_pixels, &w, &h))
     {
         frame_w = w;
@@ -898,7 +921,13 @@ PSXAPI int psx_main(int argc, char **argv)
     size_t i;
 
     load_config(argc, argv);
-    render_init();
+    if (render_scale <= 0)
+    {
+        /* VRAM drawn at about the height it is shown at */
+        int h = display_mode == DISPLAY_BORDERLESS ? GetSystemMetrics(SM_CYSCREEN) : res_h;
+        render_scale = (h + 239) / 240;
+    }
+    render_init(render_hw, render_scale);
     psx_gte_init();
     init_boot_params();
     start_hardware();

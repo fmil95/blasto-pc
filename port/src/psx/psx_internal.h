@@ -56,7 +56,7 @@ void psx_cd_reset(void);
 void psx_gpu_reset(void);
 void psx_mdec_reset(void);
 
-/* ---- render (render_soft.c; later a hardware backend) ---------------- */
+/* ---- render (render.c picks render_soft.c or render_d3d11.c) ---------- */
 /* The renderer receives decoded GPU work in VRAM coordinates; everything
  * above it (primitive decoding, environments, ordering tables) is shared by
  * every backend. */
@@ -82,19 +82,53 @@ typedef struct
     int set_mask, check_mask;
 } GpuState;
 
-void render_init(void);
-uint16_t *render_vram(void); /* 1024x512, 15-bit */
+/* hardware: try the Direct3D 11 backend, drawing VRAM at `scale` times its
+ * size; falls back to software. Returns 1 when the hardware backend runs. */
+int render_init(int hardware, int scale);
+int render_is_hardware(void);
 void render_fill(int x, int y, int w, int h, uint16_t color);
 void render_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
 void render_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
 void render_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1);
-/* Converts the display area to 32-bit XRGB for the window. */
+/* VRAM transfers (LoadImage, StoreImage, MoveImage); coordinates wrap */
+void render_load(int x, int y, int w, int h, const uint16_t *src);
+void render_store(int x, int y, int w, int h, uint16_t *dst);
+void render_move(int sx, int sy, int dx, int dy, int w, int h);
+/* Converts the display area to 32-bit XRGB (the software window, frame dumps). */
 void render_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);
+/* Hardware backend: shows the display area (`on` 0: black) in the window. */
+void render_present(void *hwnd, int on, int x, int y, int w, int h, int rgb24);
+
+/* the backends behind render.c */
+void soft_init(void);
+void soft_fill(int x, int y, int w, int h, uint16_t color);
+void soft_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
+void soft_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
+void soft_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1);
+void soft_load(int x, int y, int w, int h, const uint16_t *src);
+void soft_store(int x, int y, int w, int h, uint16_t *dst);
+void soft_move(int sx, int sy, int dx, int dy, int w, int h);
+void soft_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);
+/* converts from any 1024x512 15-bit VRAM image, as soft_scanout does */
+void render_convert(const uint16_t *vram, uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);
+
+int d3d_init(int scale);
+void d3d_fill(int x, int y, int w, int h, uint16_t color);
+void d3d_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
+void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
+void d3d_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1);
+void d3d_load(int x, int y, int w, int h, const uint16_t *src);
+void d3d_store(int x, int y, int w, int h, uint16_t *dst);
+void d3d_move(int sx, int sy, int dx, int dy, int w, int h);
+void d3d_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);
+void d3d_present(void *hwnd, int on, int x, int y, int w, int h, int rgb24);
 
 /* ---- libgpu.c: what the window shows ----------------------------------- */
 /* Fills `dst` (up to 640x512) with the displayed area; returns 0 when the
  * display is off. */
 int psx_gpu_scanout(uint32_t *dst, int *w, int *h);
+/* The display area in VRAM; returns 0 when the display is off. */
+int psx_gpu_display(int *x, int *y, int *w, int *h, int *rgb24);
 
 /* ---- audio_out.c: starts the sound output thread ------------------------- */
 void psx_audio_start(void);

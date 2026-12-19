@@ -6,6 +6,7 @@
  *   display=windowed | fullscreen | borderless
  *   resolution=WIDTHxHEIGHT@HZ
  *   renderer=software | hardware
+ *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
  * Every other line of the file is kept as it is.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -24,6 +25,7 @@ enum
     ID_DISPLAY = 100,
     ID_RESOLUTION,
     ID_RENDERER,
+    ID_SCALE,
     ID_PLAY,
     ID_QUIT
 };
@@ -31,7 +33,9 @@ enum
 static const char *const display_keys[] = {"fullscreen", "windowed", "borderless"};
 static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderless"};
 static const char *const renderer_keys[] = {"software", "hardware"};
-static const char *const renderer_names[] = {"Software", "Hardware (not implemented yet)"};
+static const char *const renderer_names[] = {"Software", "Hardware (Direct3D 11)"};
+static const char *const scale_keys[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8"};
+static const char *const scale_names[] = {"Auto (from the resolution)", "Native (1x)", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
 
 typedef struct Mode
 {
@@ -43,7 +47,7 @@ static int mode_count;
 
 static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
-static HWND display_box, resolution_box, renderer_box;
+static HWND display_box, resolution_box, renderer_box, scale_box;
 static HFONT ui_font;
 static int dpi = 96;
 
@@ -133,8 +137,8 @@ static void ini_get(const char *key, char *out, int size)
     fclose(f);
 }
 
-/* Rewrites blasto.ini with the three video keys set, other lines kept. */
-static int ini_save(const char *display, const char *resolution, const char *renderer)
+/* Rewrites blasto.ini with the video keys set, other lines kept. */
+static int ini_save(const char *display, const char *resolution, const char *renderer, const char *scale_key)
 {
     static char text[64 * 1024];
     char line[1024];
@@ -147,7 +151,7 @@ static int ini_save(const char *display, const char *resolution, const char *ren
         while (fgets(line, sizeof(line), f) != NULL)
         {
             if (strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
-                strncmp(line, "renderer=", 9) == 0)
+                strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0)
             {
                 continue;
             }
@@ -171,7 +175,7 @@ static int ini_save(const char *display, const char *resolution, const char *ren
         return 0;
     }
     fputs(text, f);
-    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\n", display, resolution, renderer);
+    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\n", display, resolution, renderer, scale_key);
     fclose(f);
     return 1;
 }
@@ -197,6 +201,8 @@ static void update_enabled(void)
     /* borderless covers the monitor at the desktop's own mode */
     int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
     EnableWindow(resolution_box, d != 2);
+    /* the software renderer draws at the PS1's own resolution */
+    EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
 }
 
 static void fill_controls(void)
@@ -253,6 +259,13 @@ static void fill_controls(void)
     }
     ini_get("renderer", value, sizeof(value));
     SendMessageA(renderer_box, CB_SETCURSEL, find_key(renderer_keys, 2, value, 0), 0);
+
+    for (i = 0; i < 9; i++)
+    {
+        SendMessageA(scale_box, CB_ADDSTRING, 0, (LPARAM)scale_names[i]);
+    }
+    ini_get("scale", value, sizeof(value));
+    SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 0), 0);
     update_enabled();
 }
 
@@ -265,6 +278,7 @@ static void play(HWND hwnd)
     int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
     int m = (int)SendMessageA(resolution_box, CB_GETCURSEL, 0, 0);
     int r = (int)SendMessageA(renderer_box, CB_GETCURSEL, 0, 0);
+    int s = (int)SendMessageA(scale_box, CB_GETCURSEL, 0, 0);
 
     if (m < 0 || m >= mode_count)
     {
@@ -278,7 +292,7 @@ static void play(HWND hwnd)
     {
         strcpy(resolution, "960x720@60");
     }
-    if (!ini_save(display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r]))
+    if (!ini_save(display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r], scale_keys[s < 0 ? 0 : s]))
     {
         MessageBoxA(hwnd, "Could not write blasto.ini.", "Blasto", MB_ICONERROR | MB_OK);
         return;
@@ -310,7 +324,7 @@ static void create_controls(HWND hwnd)
     const int lx = 24, cx = 120, cw = 220, row = 34;
     int y = 40;
 
-    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 140, 0);
+    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 174, 0);
     add(hwnd, "STATIC", "Display", SS_LEFT, lx, y + 4, 90, 20, 0);
     display_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_DISPLAY);
     y += row;
@@ -319,9 +333,12 @@ static void create_controls(HWND hwnd)
     y += row;
     add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
     renderer_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_RENDERER);
+    y += row;
+    add(hwnd, "STATIC", "Internal res.", SS_LEFT, lx, y + 4, 90, 20, 0);
+    scale_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 300, ID_SCALE);
 
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 164, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 164, 90, 28, ID_QUIT);
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 198, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 198, 90, 28, ID_QUIT);
     fill_controls();
 }
 
@@ -336,6 +353,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             switch (LOWORD(wp))
             {
                 case ID_DISPLAY:
+                case ID_RENDERER:
                     if (HIWORD(wp) == CBN_SELCHANGE)
                     {
                         update_enabled();
@@ -403,7 +421,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(206));
+    SetRect(&rc, 0, 0, scale(376), scale(240));
     AdjustWindowRect(&rc, style, FALSE);
     hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);
