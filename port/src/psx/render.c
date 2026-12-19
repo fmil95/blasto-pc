@@ -25,6 +25,8 @@ int render_is_hardware(void)
 
 void render_fill(int x, int y, int w, int h, uint16_t color)
 {
+    if (psx_trace_on)
+        trace_count(TR_FILL, 1);
     if (hw)
         d3d_fill(x, y, w, h, color);
     else
@@ -33,6 +35,8 @@ void render_fill(int x, int y, int w, int h, uint16_t color)
 
 void render_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2)
 {
+    if (psx_trace_on)
+        trace_count(TR_TRI, 1);
     if (hw)
         d3d_triangle(st, v0, v1, v2);
     else
@@ -41,6 +45,8 @@ void render_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v
 
 void render_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c)
 {
+    if (psx_trace_on)
+        trace_count(TR_RECT, 1);
     if (hw)
         d3d_rect(st, x, y, w, h, c);
     else
@@ -49,6 +55,8 @@ void render_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex
 
 void render_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1)
 {
+    if (psx_trace_on)
+        trace_count(TR_LINE, 1);
     if (hw)
         d3d_line(st, v0, v1);
     else
@@ -57,6 +65,8 @@ void render_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1)
 
 void render_load(int x, int y, int w, int h, const uint16_t *src)
 {
+    if (psx_trace_on)
+        trace_count(TR_LOAD, 1);
     if (hw)
         d3d_load(x, y, w, h, src);
     else
@@ -65,14 +75,20 @@ void render_load(int x, int y, int w, int h, const uint16_t *src)
 
 void render_store(int x, int y, int w, int h, uint16_t *dst)
 {
+    double t0 = psx_trace_on ? psx_time() : 0;
+
     if (hw)
         d3d_store(x, y, w, h, dst);
     else
         soft_store(x, y, w, h, dst);
+    if (psx_trace_on)
+        trace_add(TR_STORE, psx_time() - t0);
 }
 
 void render_move(int sx, int sy, int dx, int dy, int w, int h)
 {
+    if (psx_trace_on)
+        trace_count(TR_MOVE, 1);
     if (hw)
         d3d_move(sx, sy, dx, dy, w, h);
     else
@@ -81,10 +97,14 @@ void render_move(int sx, int sy, int dx, int dy, int w, int h)
 
 void render_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24)
 {
+    double t0 = psx_trace_on ? psx_time() : 0;
+
     if (hw)
         d3d_scanout(dst, dst_pitch, x, y, w, h, rgb24);
     else
         soft_scanout(dst, dst_pitch, x, y, w, h, rgb24);
+    if (psx_trace_on)
+        trace_add(TR_SCANOUT, psx_time() - t0);
 }
 
 void render_present(void *hwnd, int on, int x, int y, int w, int h, int rgb24)

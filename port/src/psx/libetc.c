@@ -70,7 +70,17 @@ int VSync(int mode)
             target = psx_vblank_count + 1;
         }
     }
-    psx_park_until(reached, &target);
+    if (psx_trace_on)
+    {
+        double t0 = psx_time();
+
+        psx_park_until(reached, &target);
+        trace_add(TR_WAIT, psx_time() - t0);
+    }
+    else
+    {
+        psx_park_until(reached, &target);
+    }
     last_vsync = psx_vblank_count;
     return 0;
 }

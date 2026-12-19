@@ -25,6 +25,20 @@
 extern volatile uint32_t psx_vblank_count;
 /* Seconds since start (high-resolution clock). */
 double psx_time(void);
+
+/* trace.c: the performance tracer (trace=1) */
+enum { TR_FRAME, TR_WAIT, TR_TRI, TR_RECT, TR_LINE, TR_FILL, TR_LOAD, TR_MOVE, TR_STORE, TR_SCANOUT, TR_PRESENT, TR_LATE, TR_COUNT };
+typedef struct
+{
+    int n[TR_COUNT];
+    double t[TR_COUNT], max[TR_COUNT];
+} TraceCounts;
+extern int psx_trace_on;
+void trace_init(void);
+void trace_add(int what, double secs);
+void trace_count(int what, int n);
+void trace_frame(void);
+int trace_vblank(void);
 /* Game thread: gives a pending interrupt the chance to run (non-blocking
  * library polls call this). */
 void psx_safe_point(void);

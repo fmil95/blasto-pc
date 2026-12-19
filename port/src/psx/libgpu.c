@@ -370,6 +370,10 @@ void DrawOTag(u_long *p)
     P_TAG *t = (P_TAG *)p;
     int guard = 0;
 
+    if (psx_trace_on)
+    {
+        trace_frame();
+    }
     while (t != NULL)
     {
         if (t->len != 0)

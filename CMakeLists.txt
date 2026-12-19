@@ -30,6 +30,7 @@ add_library(psx SHARED
     ${PORT}/src/psx/render.c
     ${PORT}/src/psx/render_soft.c
     ${PORT}/src/psx/render_d3d11.c
+    ${PORT}/src/psx/trace.c
     ${PORT}/src/psx/gte.c
     ${PORT}/src/psx/libgte.c
     ${PORT}/src/psx/cd.c
@@ -43,7 +44,7 @@ add_library(psx SHARED
 )
 target_include_directories(psx PUBLIC ${PORT}/include)
 target_compile_definitions(psx PRIVATE PSX_BUILDING_DLL)
-target_link_libraries(psx PRIVATE user32 gdi32 winmm xinput dbghelp d3d11 dxgi d3dcompiler dxguid)
+target_link_libraries(psx PRIVATE user32 gdi32 winmm xinput dbghelp d3d11 dxgi d3dcompiler dxguid psapi)
 
 # ---- overlays: the decomp's executables as DLLs ---------------------------
 # Game C is compiled as it is, with PLATFORM_PC selecting the guarded PC paths.

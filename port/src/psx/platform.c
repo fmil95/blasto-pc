@@ -567,8 +567,8 @@ static void create_window(void)
     frame_info.bmiHeader.biCompression = BI_RGB;
 }
 
-/* Debugging aid: writes the frame to dump\NNNNNN.bmp. */
-static void dump_frame(void)
+/* Debugging aid: writes the frame to dump\<prefix>NNNNNN.bmp. */
+static void dump_frame_named(const char *prefix)
 {
     char path[MAX_PATH];
     BITMAPFILEHEADER fh;
@@ -577,7 +577,7 @@ static void dump_frame(void)
 
     snprintf(path, sizeof(path), "%sdump", base_dir);
     CreateDirectoryA(path, NULL);
-    snprintf(path, sizeof(path), "%sdump\\%06u.bmp", base_dir, (unsigned)psx_vblank_count);
+    snprintf(path, sizeof(path), "%sdump\\%s%06u.bmp", base_dir, prefix, (unsigned)psx_vblank_count);
     f = fopen(path, "wb");
     if (f == NULL)
     {
@@ -617,6 +617,24 @@ static void dump_frame(void)
         fwrite(&ih, sizeof(ih), 1, f);
         fwrite(vram_pixels, 4, 1024 * 512, f);
         fclose(f);
+    }
+}
+
+static void dump_frame(void)
+{
+    dump_frame_named("");
+}
+
+/* trace=1: the frame of a slow second, as dump\\slow_<vblank>.bmp */
+static void save_slow_frame(void)
+{
+    int w, h;
+
+    if (psx_gpu_scanout(frame_pixels, &w, &h))
+    {
+        frame_w = w;
+        frame_h = h;
+        dump_frame_named("slow_");
     }
 }
 
@@ -769,7 +787,22 @@ static DWORD WINAPI hw_thread(LPVOID unused)
                 next_vblank = now + FRAME_TIME; /* fell far behind */
             }
             InterlockedExchange(&vblank_due, 1);
-            present();
+            if (psx_trace_on)
+            {
+                double t0 = psx_time();
+
+                trace_add(TR_LATE, t0 - (next_vblank - FRAME_TIME));
+                present();
+                trace_add(TR_PRESENT, psx_time() - t0);
+                if (trace_vblank())
+                {
+                    save_slow_frame();
+                }
+            }
+            else
+            {
+                present();
+            }
         }
         if (irq_pending())
         {
@@ -1107,6 +1140,7 @@ PSXAPI int psx_main(int argc, char **argv)
     render_init(render_hw, render_scale);
     psx_gte_init();
     init_boot_params();
+    trace_init();
     start_hardware();
     start_sampler();
 
