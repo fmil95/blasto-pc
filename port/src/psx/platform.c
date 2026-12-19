@@ -272,6 +272,27 @@ static void dump_frame(void)
     fwrite(&ih, sizeof(ih), 1, f);
     fwrite(frame_pixels, 4, frame_w * frame_h, f);
     fclose(f);
+
+    /* BLASTO_VRAM=1: the whole of VRAM as well, as vram_NNNNNN.bmp */
+    if (getenv("BLASTO_VRAM") != NULL)
+    {
+        static uint32_t vram_pixels[1024 * 512];
+
+        render_scanout(vram_pixels, 1024, 0, 0, 1024, 512, 0);
+        snprintf(path, sizeof(path), "%sdump\\vram_%06u.bmp", base_dir, (unsigned)psx_vblank_count);
+        f = fopen(path, "wb");
+        if (f == NULL)
+        {
+            return;
+        }
+        fh.bfSize = fh.bfOffBits + 1024 * 512 * 4;
+        ih.biWidth = 1024;
+        ih.biHeight = -512;
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        fwrite(vram_pixels, 4, 1024 * 512, f);
+        fclose(f);
+    }
 }
 
 static void present(void)

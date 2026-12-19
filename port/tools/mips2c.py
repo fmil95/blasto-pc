@@ -268,6 +268,8 @@ def emit_insn(ins, fname, nxt):
         t = "u64" if op == "multu" else "s64"
         c = "u32" if op == "multu" else "s32"
         return f"{{ {t} p_ = ({t})({c}){reg(a[0])} * ({c}){reg(a[1])}; lo = (u32)p_; hi = (u32)(p_ >> 32); }}"
+    if op in STORES:
+        return f"*({STORES[op]} *){mem(a[1])} = ({STORES[op]}){reg(a[0])};"
     d = a[0].lstrip("$") if a else None
     if d == "zero":
         return ""  # writes to $zero are dropped
@@ -283,8 +285,6 @@ def emit_insn(ins, fname, nxt):
             # the next instruction still sees the old value
             return f"ld_ = (u32){val};", d
         return f"{d} = (u32){val};"
-    if op in STORES:
-        return f"*({STORES[op]} *){mem(a[1])} = ({STORES[op]}){reg(a[0])};"
     if op == "lui":
         v, sym = imm(a[1], signed=False)
         return f"{d} = {sym};" if sym else f"{d} = 0x{(v << 16) & 0xFFFFFFFF:X}u;"
