@@ -8,7 +8,8 @@
  *
  * Primitives are batched and drawn with a pixel shader that follows
  * render_soft.c's pixel pipeline: texels come from a copy of VRAM, colours
- * are modulated, dithered (on the native pixel grid) and cut to 5 bits. The
+ * are modulated, dithered (on the native pixel grid) and cut to 5 bits
+ * (with dither=0, kept at full precision instead, see set_consts). The
  * semi-transparency modes become blend states. Dual-source blending gives
  * each texel its own opacity in one pass; mode 2 (subtract) cannot express
  * an opaque texel, so its primitives draw their opaque texels first. The
@@ -40,7 +41,7 @@
 static const char shader_src[] =
     "cbuffer C : register(b0)\n"
     "{\n"
-    "    int4 g_misc;  /* scale, rgb24 */\n"
+    "    int4 g_misc;  /* scale, rgb24, full colour (dither=0) */\n"
     "    int4 g_rect;  /* pass parameter */\n"
     "    float4 g_vp;  /* present: viewport x, y, w, h */\n"
     "    float4 g_col; /* fill colour */\n"
@@ -122,7 +123,8 @@ static const char shader_src[] =
     "{\n"
     "    uint fl = i.tex >> 21;\n"
     "    int2 np = int2(i.pos.xy) / g_misc.x;\n"
-    "    float3 col = floor(i.col + 0.001);\n"
+    "    bool full = g_misc.z != 0;\n"
+    "    float3 col = full ? i.col : floor(i.col + 0.001);\n"
     "    bool semi = (fl & 4u) != 0u;\n"
     "    uint mask = (fl & 64u) != 0u ? 0x8000u : 0u;\n"
     "    float3 f;\n"
@@ -160,7 +162,11 @@ static const char shader_src[] =
     "        f = float3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u)) * 8.0;\n"
     "        if ((fl & 2u) == 0u)\n"
     "        {\n"
-    "            f = floor(f * col / 128.0);\n"
+    "            f = f * col / 128.0;\n"
+    "            if (!full)\n"
+    "            {\n"
+    "                f = floor(f);\n"
+    "            }\n"
     "        }\n"
     "        mask |= t & 0x8000u;\n"
     "    }\n"
@@ -173,14 +179,19 @@ static const char shader_src[] =
     "    {\n"
     "        discard;\n"
     "    }\n"
-    "    if ((fl & 32u) != 0u)\n"
+    "    if ((fl & 32u) != 0u && !full)\n"
     "    {\n"
     "        f += dither[(np.y & 3) * 4 + (np.x & 3)];\n"
     "    }\n"
-    "    f = floor(clamp(f, 0.0, 255.0) / 8.0);\n"
+    "    /* full colour keeps the fraction of a 5-bit step: 248 is the top */\n"
+    "    f = clamp(f, 0.0, 255.0) / 8.0;\n"
+    "    if (!full)\n"
+    "    {\n"
+    "        f = floor(f);\n"
+    "    }\n"
     "    uint abr = (fl >> 3) & 3u;\n"
     "    PO o;\n"
-    "    o.c0 = float4(f / 31.0, mask != 0u ? 1.0 : 0.0);\n"
+    "    o.c0 = float4(saturate(f / 31.0), mask != 0u ? 1.0 : 0.0);\n"
     "    o.c1 = float4(0.0, 0.0, 0.0, 0.0);\n"
     "    if (semi)\n"
     "    {\n"
@@ -195,7 +206,7 @@ static const char shader_src[] =
     "        }\n"
     "        else if (abr == 3u)\n"
     "        {\n"
-    "            o.c0.rgb = floor(f / 4.0) / 31.0;\n"
+    "            o.c0.rgb = (full ? f / 4.0 : floor(f / 4.0)) / 31.0;\n"
     "            o.c1 = float4(1.0, 1.0, 1.0, 0.0);\n"
     "        }\n"
     "        /* 2: the subtracting blend state */\n"
@@ -247,7 +258,8 @@ static const char shader_src[] =
     "    int2 size = int2(1024, 512) * g_misc.x;\n"
     "    int2 s = int2((float2(g_rect.xy) + t * float2(g_rect.zw)) * float(g_misc.x));\n"
     "    s = min(s, (g_rect.xy + g_rect.zw) * g_misc.x - 1) % size;\n"
-    "    return float4(steps(g_vram.Load(int3(s, 0)).rgb) / 31.0, 1.0);\n"
+    "    float3 c = g_vram.Load(int3(s, 0)).rgb;\n"
+    "    return float4(g_misc.z != 0 ? saturate(c) : steps(c) / 31.0, 1.0);\n"
     "}\n";
 
 /* ---- state ------------------------------------------------------------------------- */
@@ -528,6 +540,10 @@ static void set_consts(const Consts *c)
     {
         memcpy(m.pData, c, sizeof(*c));
         ((Consts *)m.pData)->misc[0] = scale;
+        /* dither=0: drawn colours keep their full precision in VRAM instead
+         * of the PS1's 5 bits a channel, which bands without the dither.
+         * Texels and uploads are still exact n/31 and read back as 5 bits. */
+        ((Consts *)m.pData)->misc[2] = !psx_opt_dither;
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
     }
 }

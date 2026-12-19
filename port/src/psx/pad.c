@@ -49,7 +49,7 @@ static const struct
     {'A', PAD_LEFT},          {VK_LEFT, PAD_LEFT},
     {'D', PAD_RIGHT},         {VK_RIGHT, PAD_RIGHT},
     {VK_RETURN, PAD_START},   {VK_BACK, PAD_SELECT},
-    {VK_ESCAPE, PAD_TRIANGLE},
+    {VK_ESCAPE, PAD_TRIANGLE}, {'E', PAD_TRIANGLE}, /* use: red switches; back in menus */
     {VK_SPACE, PAD_CROSS},    /* jump */
     {VK_LCONTROL, PAD_R1},    /* walk */
     {VK_LSHIFT, PAD_L2},      /* strafe left */
