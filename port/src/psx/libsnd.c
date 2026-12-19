@@ -486,24 +486,39 @@ void SsSeqCalledTbyT(void)
 
 void SsUtReverbOn(void)
 {
-    spu_set_reverb(reverb_type, reverb_l, reverb_r);
+    spu_set_reverb_enable(1);
 }
 
 void SsUtReverbOff(void)
 {
-    spu_set_reverb(0, 0, 0);
+    spu_set_reverb_enable(0);
 }
 
 short SsUtSetReverbType(short type)
 {
+    if (type < 0 || type > 9)
+    {
+        return -1;
+    }
+    if (type != reverb_type)
+    {
+        psx_log("snd: reverb mode %d\n", type);
+    }
     reverb_type = type;
+    spu_set_reverb_mode(type);
     return type;
 }
 
+/* depth 0..127; libsnd scales it to the SPU's 0..0x7FFF at once */
 void SsUtSetReverbDepth(short ldepth, short rdepth)
 {
-    reverb_l = ldepth;
-    reverb_r = rdepth;
+    reverb_l = (int16_t)(ldepth * 0x7FFF / 127);
+    reverb_r = (int16_t)(rdepth * 0x7FFF / 127);
+    if (ldepth != 0 || rdepth != 0)
+    {
+        psx_log("snd: reverb depth %d/%d\n", ldepth, rdepth);
+    }
+    spu_set_reverb_depth(reverb_l, reverb_r);
 }
 
 /* ---- sequencer ------------------------------------------------------------------- */

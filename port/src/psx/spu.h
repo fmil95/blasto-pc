@@ -38,7 +38,12 @@ int spu_voice_active(int voice);
 int spu_voice_releasing(int voice);
 
 void spu_set_master_volume(int16_t left, int16_t right);
-void spu_set_reverb(int type, int16_t depth_left, int16_t depth_right);
+/* Reverb: libspu's mode (0 = off, 1 = room .. 9 = pipe), which also clears
+ * the work area; on/off (the SPU's reverb master enable); the output depth,
+ * 0..0x7FFF. */
+void spu_set_reverb_mode(int mode);
+void spu_set_reverb_enable(int on);
+void spu_set_reverb_depth(int16_t left, int16_t right);
 
 /* CD audio input (decoded XA, later CD-DA): stereo frames at `rate` Hz. */
 void spu_cd_input(const int16_t *frames, int count, int rate);

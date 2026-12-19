@@ -5,8 +5,9 @@
  * hardware's block flags (loop start/end/repeat), 12-bit pitch counters,
  * the ADSR envelope generator and per-voice volumes. CD audio (decoded XA
  * from cd.c) arrives through spu_cd_input and is mixed like the console's
- * CD input. Not emulated: reverb, noise, pitch modulation, the gaussian
- * interpolation filter (linear interpolation is used).
+ * CD input. The reverb unit runs the hardware's algorithm at 22050 Hz on
+ * the voices with reverb on. Not emulated: noise, pitch modulation, the
+ * gaussian interpolation filter (linear interpolation is used).
  *
  * The game and hardware threads change voices while the audio thread
  * renders, so everything here is under one lock.
@@ -58,6 +59,25 @@ static int lock_ready;
 static uint8_t ram[SPU_RAM_SIZE];
 static Voice voices[SPU_VOICES];
 static int16_t master_l = 0x3FFF, master_r = 0x3FFF;
+
+/* reverb: registers, work area (apart from sound RAM, which here holds only
+ * samples; on the console it sits at the end of it), state */
+enum
+{
+    dAPF1, dAPF2, vIIR, vCOMB1, vCOMB2, vCOMB3, vCOMB4, vWALL, vAPF1, vAPF2,
+    mLSAME, mRSAME, mLCOMB1, mRCOMB1, mLCOMB2, mRCOMB2, dLSAME, dRSAME,
+    mLDIFF, mRDIFF, mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF,
+    mLAPF1, mRAPF1, mLAPF2, mRAPF2, vLIN, vRIN
+};
+static uint16_t rev[32];
+static int16_t rev_ram[SPU_RAM_SIZE / 2];
+static uint32_t rev_base = SPU_RAM_SIZE, rev_addr = SPU_RAM_SIZE; /* bytes */
+static int rev_on;
+static int16_t rev_depth_l, rev_depth_r;
+static int32_t rev_in_l, rev_in_r;     /* input summed over the two samples of a step */
+static int16_t rev_out_l, rev_out_r;   /* last output, and the one before */
+static int16_t rev_prev_l, rev_prev_r;
+static int rev_odd;
 
 /* CD audio input: a ring of stereo frames at the source rate */
 #define CD_RING 32768
@@ -221,6 +241,11 @@ static void next_block(Voice *v)
     decode_block(v);
 }
 
+static int16_t clamp16(int32_t s)
+{
+    return (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+}
+
 /* ---- envelope -------------------------------------------------------------- */
 
 /* One envelope step of the hardware: rate = shift and step, exponential and
@@ -291,12 +316,110 @@ static void env_tick(Voice *v)
     }
 }
 
-/* ---- rendering ----------------------------------------------------------------- */
+/* ---- reverb ------------------------------------------------------------------- */
 
-static int16_t clamp16(int32_t s)
+/* libspu's reverb modes (SPU_REV_MODE_OFF, ROOM, STUDIO_A/B/C, HALL, SPACE,
+ * ECHO, DELAY, PIPE) as the game's libspu has them: the 32 reverb registers
+ * (dAPF1, dAPF2, vIIR, vCOMB1..4, vWALL, vAPF1, vAPF2, mLSAME, mRSAME,
+ * mLCOMB1, mRCOMB1, mLCOMB2, mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF,
+ * mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF, mLAPF1, mRAPF1,
+ * mLAPF2, mRAPF2, vLIN, vRIN) and the work area's start (mBASE, in 8-byte
+ * units). */
+static const uint16_t reverb_modes[10][32] = {
+    {0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000},
+    {0x007D, 0x005B, 0x6D80, 0x54B8, 0xBED0, 0x0000, 0x0000, 0xBA80, 0x5800, 0x5300, 0x04D6, 0x0333, 0x03F0, 0x0227, 0x0374, 0x01EF,
+     0x0334, 0x01B5, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x01B4, 0x0136, 0x00B8, 0x005C, 0x8000, 0x8000},
+    {0x0033, 0x0025, 0x70F0, 0x4FA8, 0xBCE0, 0x4410, 0xC0F0, 0x9C00, 0x5280, 0x4EC0, 0x03E4, 0x031B, 0x03A4, 0x02AF, 0x0372, 0x0266,
+     0x031C, 0x025D, 0x025C, 0x018E, 0x022F, 0x0135, 0x01D2, 0x00B7, 0x018F, 0x00B5, 0x00B4, 0x0080, 0x004C, 0x0026, 0x8000, 0x8000},
+    {0x00B1, 0x007F, 0x70F0, 0x4FA8, 0xBCE0, 0x4510, 0xBEF0, 0xB4C0, 0x5280, 0x4EC0, 0x0904, 0x076B, 0x0824, 0x065F, 0x07A2, 0x0616,
+     0x076C, 0x05ED, 0x05EC, 0x042E, 0x050F, 0x0305, 0x0462, 0x02B7, 0x042F, 0x0265, 0x0264, 0x01B2, 0x0100, 0x0080, 0x8000, 0x8000},
+    {0x00E3, 0x00A9, 0x6F60, 0x4FA8, 0xBCE0, 0x4510, 0xBEF0, 0xA680, 0x5680, 0x52C0, 0x0DFB, 0x0B58, 0x0D09, 0x0A3C, 0x0BD9, 0x0973,
+     0x0B59, 0x08DA, 0x08D9, 0x05E9, 0x07EC, 0x04B0, 0x06EF, 0x03D2, 0x05EA, 0x031D, 0x031C, 0x0238, 0x0154, 0x00AA, 0x8000, 0x8000},
+    {0x01A5, 0x0139, 0x6000, 0x5000, 0x4C00, 0xB800, 0xBC00, 0xC000, 0x6000, 0x5C00, 0x15BA, 0x11BB, 0x14C2, 0x10BD, 0x11BC, 0x0DC1,
+     0x11C0, 0x0DC3, 0x0DC0, 0x09C1, 0x0BC4, 0x07C1, 0x0A00, 0x06CD, 0x09C2, 0x05C1, 0x05C0, 0x041A, 0x0274, 0x013A, 0x8000, 0x8000},
+    {0x033D, 0x0231, 0x7E00, 0x5000, 0xB400, 0xB000, 0x4C00, 0xB000, 0x6000, 0x5400, 0x1ED6, 0x1A31, 0x1D14, 0x183B, 0x1BC2, 0x16B2,
+     0x1A32, 0x15EF, 0x15EE, 0x1055, 0x1334, 0x0F2D, 0x11F6, 0x0C5D, 0x1056, 0x0AE1, 0x0AE0, 0x07A2, 0x0464, 0x0232, 0x8000, 0x8000},
+    {0x0001, 0x0001, 0x7FFF, 0x7FFF, 0x0000, 0x0000, 0x0000, 0x8100, 0x0000, 0x0000, 0x1FFF, 0x0FFF, 0x1005, 0x0005, 0x0000, 0x0000,
+     0x1005, 0x0005, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1004, 0x1002, 0x0004, 0x0002, 0x8000, 0x8000},
+    {0x0001, 0x0001, 0x7FFF, 0x7FFF, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1FFF, 0x0FFF, 0x1005, 0x0005, 0x0000, 0x0000,
+     0x1005, 0x0005, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1004, 0x1002, 0x0004, 0x0002, 0x8000, 0x8000},
+    {0x0017, 0x0013, 0x70F0, 0x4FA8, 0xBCE0, 0x4510, 0xBEF0, 0x8500, 0x5F80, 0x54C0, 0x0371, 0x02AF, 0x02E5, 0x01DF, 0x02B0, 0x01D7,
+     0x0358, 0x026A, 0x01D6, 0x011E, 0x012D, 0x00B1, 0x011F, 0x0059, 0x01A0, 0x00E3, 0x0058, 0x0040, 0x0028, 0x0014, 0x8000, 0x8000},
+};
+static const uint16_t reverb_bases[10] = {0xFFFE, 0xFB28, 0xFC18, 0xF6F8, 0xF204, 0xEA44, 0xE128, 0xCFF8, 0xCFF8, 0xF880};
+
+/* The work area word `offset` bytes after the current address, wrapping
+ * inside the work area. */
+static int16_t *rev_at(uint32_t offset)
 {
-    return (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+    uint32_t a = rev_addr + offset;
+
+    if (a >= SPU_RAM_SIZE)
+    {
+        a = a - SPU_RAM_SIZE + rev_base;
+    }
+    return &rev_ram[(a & (SPU_RAM_SIZE - 1)) >> 1];
 }
+
+#define R(r) (rev[r] * 8u)
+#define V(r) ((int32_t)(int16_t)rev[r])
+#define MUL(a, b) (((int32_t)(a) * (b)) >> 15)
+
+/* One reverb step (22050 Hz) on the summed input; psx-spx's algorithm. */
+static void reverb_step(int32_t in_l, int32_t in_r)
+{
+    int32_t lin = MUL(clamp16(in_l), V(vLIN)), rin = MUL(clamp16(in_r), V(vRIN));
+    int32_t l, r, t, d;
+
+    if (rev_base >= SPU_RAM_SIZE)
+    {
+        return;
+    }
+    /* same side and cross reflections */
+    *rev_at(R(mLSAME)) = clamp16(MUL(lin + MUL(*rev_at(R(dLSAME)), V(vWALL)) - *rev_at(R(mLSAME) - 2), V(vIIR)) +
+                                 *rev_at(R(mLSAME) - 2));
+    *rev_at(R(mRSAME)) = clamp16(MUL(rin + MUL(*rev_at(R(dRSAME)), V(vWALL)) - *rev_at(R(mRSAME) - 2), V(vIIR)) +
+                                 *rev_at(R(mRSAME) - 2));
+    *rev_at(R(mLDIFF)) = clamp16(MUL(lin + MUL(*rev_at(R(dRDIFF)), V(vWALL)) - *rev_at(R(mLDIFF) - 2), V(vIIR)) +
+                                 *rev_at(R(mLDIFF) - 2));
+    *rev_at(R(mRDIFF)) = clamp16(MUL(rin + MUL(*rev_at(R(dLDIFF)), V(vWALL)) - *rev_at(R(mRDIFF) - 2), V(vIIR)) +
+                                 *rev_at(R(mRDIFF) - 2));
+    /* early echo */
+    l = MUL(*rev_at(R(mLCOMB1)), V(vCOMB1)) + MUL(*rev_at(R(mLCOMB2)), V(vCOMB2)) +
+        MUL(*rev_at(R(mLCOMB3)), V(vCOMB3)) + MUL(*rev_at(R(mLCOMB4)), V(vCOMB4));
+    r = MUL(*rev_at(R(mRCOMB1)), V(vCOMB1)) + MUL(*rev_at(R(mRCOMB2)), V(vCOMB2)) +
+        MUL(*rev_at(R(mRCOMB3)), V(vCOMB3)) + MUL(*rev_at(R(mRCOMB4)), V(vCOMB4));
+    /* the two all-pass filters */
+    d = *rev_at(R(mLAPF1) - R(dAPF1));
+    t = clamp16(l - MUL(d, V(vAPF1)));
+    *rev_at(R(mLAPF1)) = (int16_t)t;
+    l = MUL(t, V(vAPF1)) + d;
+    d = *rev_at(R(mRAPF1) - R(dAPF1));
+    t = clamp16(r - MUL(d, V(vAPF1)));
+    *rev_at(R(mRAPF1)) = (int16_t)t;
+    r = MUL(t, V(vAPF1)) + d;
+    d = *rev_at(R(mLAPF2) - R(dAPF2));
+    t = clamp16(l - MUL(d, V(vAPF2)));
+    *rev_at(R(mLAPF2)) = (int16_t)t;
+    l = MUL(t, V(vAPF2)) + d;
+    d = *rev_at(R(mRAPF2) - R(dAPF2));
+    t = clamp16(r - MUL(d, V(vAPF2)));
+    *rev_at(R(mRAPF2)) = (int16_t)t;
+    r = MUL(t, V(vAPF2)) + d;
+
+    rev_prev_l = rev_out_l;
+    rev_prev_r = rev_out_r;
+    rev_out_l = clamp16(l);
+    rev_out_r = clamp16(r);
+    rev_addr += 2;
+    if (rev_addr >= SPU_RAM_SIZE)
+    {
+        rev_addr = rev_base;
+    }
+}
+
+/* ---- rendering ----------------------------------------------------------------- */
 
 /* Renders `frames` stereo frames at 44100 Hz (audio thread). */
 void spu_render(int16_t *out, int frames)
@@ -307,7 +430,7 @@ void spu_render(int16_t *out, int frames)
     LOCK();
     for (f = 0; f < frames; f++)
     {
-        int32_t l = 0, r = 0;
+        int32_t l = 0, r = 0, rl = 0, rr = 0;
 
         for (i = 0; i < SPU_VOICES; i++)
         {
@@ -326,8 +449,17 @@ void spu_render(int16_t *out, int frames)
             s = a + (((b - a) * frac) >> 12);
             env_tick(v);
             s = s * v->level >> 15;
-            l += s * v->vol_l >> 14;
-            r += s * v->vol_r >> 14;
+            {
+                int32_t vl = s * v->vol_l >> 14, vr = s * v->vol_r >> 14;
+
+                l += vl;
+                r += vr;
+                if (v->reverb)
+                {
+                    rl += vl;
+                    rr += vr;
+                }
+            }
 
             v->counter += v->pitch > 0x3FFF ? 0x3FFF : v->pitch;
             while ((v->counter >> 12) >= 28)
@@ -336,6 +468,27 @@ void spu_render(int16_t *out, int frames)
                 v->last = v->block[27];
                 next_block(v);
             }
+        }
+
+        /* reverb: a step every other sample, on the two samples' input; its
+         * output between steps is interpolated */
+        if (rev_on)
+        {
+            rev_in_l += rl;
+            rev_in_r += rr;
+            if (rev_odd)
+            {
+                reverb_step(rev_in_l >> 1, rev_in_r >> 1);
+                rev_in_l = rev_in_r = 0;
+                l += MUL(rev_out_l, rev_depth_l);
+                r += MUL(rev_out_r, rev_depth_r);
+            }
+            else
+            {
+                l += MUL((rev_prev_l + rev_out_l) >> 1, rev_depth_l);
+                r += MUL((rev_prev_r + rev_out_r) >> 1, rev_depth_r);
+            }
+            rev_odd ^= 1;
         }
 
         /* CD input */
@@ -455,9 +608,42 @@ void spu_set_master_volume(int16_t l, int16_t r)
     master_r = r;
 }
 
-void spu_set_reverb(int type, int16_t dl, int16_t dr)
+void spu_set_reverb_mode(int mode)
 {
-    /* reverb is not emulated */
+    lock_init();
+    LOCK();
+    if (mode < 0 || mode > 9)
+    {
+        mode = 0;
+    }
+    memcpy(rev, reverb_modes[mode], sizeof(rev));
+    rev_base = reverb_bases[mode] * 8u;
+    if (mode == 0 || rev_base >= SPU_RAM_SIZE)
+    {
+        rev_base = SPU_RAM_SIZE; /* off */
+    }
+    rev_addr = rev_base;
+    memset(rev_ram, 0, sizeof(rev_ram));
+    rev_in_l = rev_in_r = 0;
+    rev_out_l = rev_out_r = rev_prev_l = rev_prev_r = 0;
+    UNLOCK();
+}
+
+void spu_set_reverb_enable(int on)
+{
+    lock_init();
+    LOCK();
+    rev_on = on;
+    UNLOCK();
+}
+
+void spu_set_reverb_depth(int16_t l, int16_t r)
+{
+    lock_init();
+    LOCK();
+    rev_depth_l = l;
+    rev_depth_r = r;
+    UNLOCK();
 }
 
 /* ---- CD input ----------------------------------------------------------------- */
@@ -518,5 +704,9 @@ void SpuQuit(void)
 
 long SpuClearReverbWorkArea(long mode)
 {
+    lock_init();
+    LOCK();
+    memset(rev_ram, 0, sizeof(rev_ram));
+    UNLOCK();
     return 0;
 }
