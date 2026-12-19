@@ -178,10 +178,12 @@ static int64_t edge(int ax, int ay, int bx, int by, int px, int py)
     return (int64_t)(bx - ax) * (py - ay) - (int64_t)(by - ay) * (px - ax);
 }
 
-/* Top-left rule: pixels on a right or bottom edge are left out. */
+/* Top-left rule: pixels on a right or bottom edge are left out. With the
+ * winding render_triangle gives (positive edge(), y down), a top edge runs
+ * towards +x and a left edge runs up. */
 static int is_top_left(int ax, int ay, int bx, int by)
 {
-    return (ay == by && bx < ax) || (by < ay);
+    return (ay == by && bx > ax) || (by < ay);
 }
 
 void render_triangle(const GpuState *s, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2)

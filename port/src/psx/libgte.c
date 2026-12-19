@@ -264,13 +264,24 @@ MATRIX *RotMatrixX(long r, MATRIX *m) { return rot_axis(r, m, 0); }
 MATRIX *RotMatrixY(long r, MATRIX *m) { return rot_axis(r, m, 1); }
 MATRIX *RotMatrixZ(long r, MATRIX *m) { return rot_axis(r, m, 2); }
 
+/* Ry * Rx * Rz, in libgte's closed form (each product shifted on its own). */
 MATRIX *RotMatrixYXZ(SVECTOR *r, MATRIX *m)
 {
-    memset(m->m, 0, sizeof(m->m));
-    m->m[0][0] = m->m[1][1] = m->m[2][2] = 4096;
-    RotMatrixY(r->vy, m);
-    RotMatrixX(r->vx, m);
-    RotMatrixZ(r->vz, m);
+    long sx = rsin(r->vx), cx = rcos(r->vx);
+    long sy = rsin(r->vy), cy = rcos(r->vy);
+    long sz = rsin(r->vz), cz = rcos(r->vz);
+    long sysx = (sy * sx) >> 12;
+    long cysx = (cy * sx) >> 12;
+
+    m->m[0][0] = (short)(((cy * cz) >> 12) + ((sysx * sz) >> 12));
+    m->m[0][1] = (short)(((sysx * cz) >> 12) - ((cy * sz) >> 12));
+    m->m[0][2] = (short)((sy * cx) >> 12);
+    m->m[1][0] = (short)((sz * cx) >> 12);
+    m->m[1][1] = (short)((cz * cx) >> 12);
+    m->m[1][2] = (short)-sx;
+    m->m[2][0] = (short)(((cysx * sz) >> 12) - ((sy * cz) >> 12));
+    m->m[2][1] = (short)(((sy * sz) >> 12) + ((cysx * cz) >> 12));
+    m->m[2][2] = (short)((cy * cx) >> 12);
     return m;
 }
 
