@@ -711,6 +711,15 @@ void SetDrawTPage(DR_TPAGE *p, int dfe, int dtd, int tpage)
     p->code[0] = _get_mode(dfe, dtd, tpage);
 }
 
+/* Mask bit: pbc tests it before drawing, pbw sets it on what is drawn
+ * (GP0 E6). */
+void SetPriority(DR_PRIO *p, int pbc, int pbw)
+{
+    setlen(p, 2);
+    p->code[0] = 0xE6000000 | (pbc ? 2 : 0) | (pbw != 0);
+    p->code[1] = 0;
+}
+
 void SetDrawArea(DR_AREA *p, RECT *r)
 {
     int x1 = r->x + r->w - 1, y1 = r->y + r->h - 1;

@@ -667,6 +667,16 @@ void psx_gte_SetGeomScreen(long h)
     g.h = (uint16_t)h;
 }
 
+void psx_gte_SetDQA(long a)
+{
+    g.dqa = (int16_t)a;
+}
+
+void psx_gte_SetDQB(long b)
+{
+    g.dqb = (int32_t)b;
+}
+
 /* ---- stores --------------------------------------------------------------------------- */
 
 static uint32_t sxy_word(int i)

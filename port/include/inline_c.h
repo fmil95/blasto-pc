@@ -39,6 +39,8 @@ PSXAPI void psx_gte_SetBackColor(long r, long g, long b);
 PSXAPI void psx_gte_SetFarColor(long r, long g, long b);
 PSXAPI void psx_gte_SetGeomOffset(long x, long y);
 PSXAPI void psx_gte_SetGeomScreen(long h);
+PSXAPI void psx_gte_SetDQA(long a);
+PSXAPI void psx_gte_SetDQB(long b);
 
 /* ---- register stores ------------------------------------------------ */
 PSXAPI void psx_gte_stsxy(void *p);
@@ -81,7 +83,7 @@ PSXAPI void psx_gte_op(unsigned long cmd);
 #define gte_ldv3c(v)           psx_gte_ldv3c(v)
 #define gte_ldv01(v0, v1)      psx_gte_ldv01(v0, v1)
 #define gte_ldv01c(v)          psx_gte_ldv01c(v)
-#define gte_llv0(v)            psx_gte_llv0(v)
+
 #define gte_ldclmv(m)          psx_gte_ldclmv(m)
 #define gte_ldsv(v)            psx_gte_ldsv(v)
 #define gte_ldlvl(v)           psx_gte_ldlvl(v)
@@ -172,6 +174,7 @@ PSXAPI void psx_gte_op(unsigned long cmd);
 #define gte_rtirtr()  psx_gte_op(0x0498012)
 #define gte_rtv0bk()  psx_gte_op(0x0482012)
 #define gte_ll()      psx_gte_op(0x04A6412)
+#define gte_llv0()    psx_gte_op(0x04A6012)
 #define gte_llv0bk()  psx_gte_op(0x04A2012)
 #define gte_llir()    psx_gte_op(0x04BE012)
 #define gte_lc()      psx_gte_op(0x04DA412)

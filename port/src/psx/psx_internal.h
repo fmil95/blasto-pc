@@ -33,7 +33,7 @@ void psx_park_until(int (*cond)(void *), void *arg);
 /* Any thread: an interrupt source has something to deliver. */
 void psx_irq_raise(void);
 __declspec(noreturn) void psx_fatal(const char *fmt, ...);
-void psx_log(const char *fmt, ...);
+PSXAPI void psx_log(const char *fmt, ...);
 const char *psx_disc_path(void);
 const char *psx_base_dir(void);
 

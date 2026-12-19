@@ -53,6 +53,34 @@ long ratan2(long y, long x)
     return (long)floor(a + 0.5);
 }
 
+/* Arctangent of a (4.12 fixed point), 4096 to the circle: as PsyQ does it,
+ * 12 CORDIC steps rotating (4096, a) onto the x axis. */
+long psx_catan(long a)
+{
+    static const long step[12] = {511, 302, 159, 81, 41, 20, 10, 5, 3, 1, 0, 0};
+    long x = 4096, y = a, z = 0;
+    int i;
+
+    for (i = 0; i < 12; i++)
+    {
+        long dx = y >> i, dy = x >> i;
+
+        if (y < 0)
+        {
+            x -= dx;
+            y += dy;
+            z -= step[i];
+        }
+        else
+        {
+            x += dx;
+            y -= dy;
+            z += step[i];
+        }
+    }
+    return z;
+}
+
 long SquareRoot0(long a)
 {
     unsigned long r;
@@ -143,6 +171,16 @@ void SetBackColor(long r, long g, long b) { psx_gte_SetBackColor(r, g, b); }
 void SetFarColor(long r, long g, long b) { psx_gte_SetFarColor(r, g, b); }
 void SetGeomOffset(long x, long y) { psx_gte_SetGeomOffset(x, y); }
 void SetGeomScreen(long h) { psx_gte_SetGeomScreen(h); }
+void SetDQA(long a) { psx_gte_SetDQA(a); }
+void SetDQB(long b) { psx_gte_SetDQB(b); }
+
+/* Depth cueing from `a` (where fog starts) and the projection distance:
+ * the same arithmetic as libgte. */
+void SetFogNear(long a, long h)
+{
+    SetDQA(-(a * 320) / h);
+    SetDQB(0x1400000);
+}
 
 void ReadRotMatrix(MATRIX *m)
 {
@@ -233,6 +271,27 @@ MATRIX *RotMatrixYXZ(SVECTOR *r, MATRIX *m)
     RotMatrixY(r->vy, m);
     RotMatrixX(r->vx, m);
     RotMatrixZ(r->vz, m);
+    return m;
+}
+
+/* libgte's closed form: each product is shifted down on its own. */
+MATRIX *RotMatrixZYX(SVECTOR *r, MATRIX *m)
+{
+    long sx = rsin(r->vx), cx = rcos(r->vx);
+    long sy = rsin(r->vy), cy = rcos(r->vy);
+    long sz = rsin(r->vz), cz = rcos(r->vz);
+    long sxsy = (sx * sy) >> 12;
+    long cxsy = (cx * sy) >> 12;
+
+    m->m[0][0] = (short)((cy * cz) >> 12);
+    m->m[0][1] = (short)(((sxsy * cz) >> 12) - ((sz * cx) >> 12));
+    m->m[0][2] = (short)(((cxsy * cz) >> 12) + ((sx * sz) >> 12));
+    m->m[1][0] = (short)((sz * cy) >> 12);
+    m->m[1][1] = (short)(((sxsy * sz) >> 12) + ((cx * cz) >> 12));
+    m->m[1][2] = (short)(((cxsy * sz) >> 12) - ((sx * cz) >> 12));
+    m->m[2][0] = (short)-sy;
+    m->m[2][1] = (short)((sx * cy) >> 12);
+    m->m[2][2] = (short)((cx * cy) >> 12);
     return m;
 }
 

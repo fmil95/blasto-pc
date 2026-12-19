@@ -11,4 +11,16 @@
  * BLASTO, ...) the way the PS1 chain-loaded PS-EXEs. Does not return. */
 PSXAPI __declspec(noreturn) void psx_run_executable(const char *name);
 
+/* Writes to blasto.log (and the debugger). */
+PSXAPI void psx_log(const char *fmt, ...);
+
+/* Copies `size` bytes at `offset` of the disc file `name` (e.g.
+ * "BLASTO.EXE;1") into `dst`. Returns 0 if it cannot. */
+PSXAPI int psx_read_disc_file(const char *name, unsigned int offset, void *dst, unsigned int size);
+
+/* An overlay that keeps its own copy of the boot parameter block (because
+ * its data points into it) names it here; it is copied back to
+ * psx_boot_params when the next executable starts. */
+PSXAPI void psx_set_boot_block(void *block);
+
 #endif /* PSXPC_H */

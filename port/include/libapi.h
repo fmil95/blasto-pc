@@ -24,6 +24,7 @@
 
 PSXAPI long SetRCnt(unsigned long spec, unsigned short target, long mode);
 PSXAPI long GetRCnt(unsigned long spec);
+PSXAPI long GetCr(void);
 PSXAPI long StartRCnt(unsigned long spec);
 PSXAPI long StopRCnt(unsigned long spec);
 PSXAPI long ResetRCnt(unsigned long spec);

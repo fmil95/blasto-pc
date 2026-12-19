@@ -213,6 +213,12 @@ long SetRCnt(unsigned long spec, unsigned short target, long mode)
     return 1;
 }
 
+/* The COP0 Cause register: there is no exception to describe on PC. */
+long GetCr(void)
+{
+    return 0;
+}
+
 long GetRCnt(unsigned long spec)
 {
     int i = spec & 0xF;

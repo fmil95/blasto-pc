@@ -41,16 +41,17 @@ add_library(psx SHARED
 )
 target_include_directories(psx PUBLIC ${PORT}/include)
 target_compile_definitions(psx PRIVATE PSX_BUILDING_DLL)
-target_link_libraries(psx PRIVATE user32 gdi32 winmm xinput)
+target_link_libraries(psx PRIVATE user32 gdi32 winmm xinput dbghelp)
 
 # ---- overlays: the decomp's executables as DLLs ---------------------------
 # Game C is compiled as it is, with PLATFORM_PC selecting the guarded PC paths.
+# ${name}_BSS_FLAGS, if set, is passed on to gen_bss_asm.py.
 function(add_overlay name version)
     set(bss_asm ${CMAKE_BINARY_DIR}/${name}_bss.asm)
     add_custom_command(
         OUTPUT ${bss_asm}
-        COMMAND Python3::Interpreter ${PORT}/tools/gen_bss_asm.py ${DECOMP} ${name} ${bss_asm}
-        DEPENDS ${PORT}/tools/gen_bss_asm.py ${DECOMP}/config/linker_syms.${name}.txt
+        COMMAND Python3::Interpreter ${PORT}/tools/gen_bss_asm.py ${DECOMP} ${name} ${bss_asm} ${${name}_BSS_FLAGS}
+        DEPENDS ${PORT}/tools/gen_bss_asm.py ${DECOMP}/config/linker_syms.${name}.txt ${ARGN}
         COMMENT "Generating the ${name} .bss layout")
     add_library(${name} SHARED ${ARGN} ${bss_asm} ${PORT}/src/overlay/${name}_pc.c)
     target_include_directories(${name} PRIVATE ${PORT}/include ${DECOMP}/include)
@@ -61,6 +62,11 @@ function(add_overlay name version)
         $<$<COMPILE_LANGUAGE:C>:/wd4013 /wd4047 /wd4024 /wd4022 /wd4133 /wd4244 /wd4142 /wd4028 /wd4029 /wd4018 /wd4146 /wd4305 /wd4057 /wd4090 /wd4101 /wd4033 /wd4716>)
     target_link_libraries(${name} PRIVATE psx)
     set_target_properties(${name} PROPERTIES LINK_FLAGS "/SAFESEH:NO")
+    # names the C uses for places inside other objects (see coff_alias.py)
+    add_custom_command(TARGET ${name} PRE_LINK
+        COMMAND Python3::Interpreter ${PORT}/tools/coff_alias.py
+            ${CMAKE_CURRENT_BINARY_DIR}/${name}.dir/$<CONFIG> ${CMAKE_BINARY_DIR}/${name}_aliases.txt
+        COMMENT "Naming the places inside ${name}'s objects")
 endfunction()
 
 file(GLOB FRONTEND_C ${DECOMP}/src/frontend/*.c)
@@ -72,9 +78,29 @@ add_overlay(frontend FRONTEND
     ${DECOMP}/src/boot/main.c
 )
 
+# BLASTO.EXE: the game. gen_exe_refs.py lays out what its C refers to by PS1
+# address without a C definition: low RAM, and the .rodata still split from
+# the executable (read from the disc at start-up).
+file(GLOB BLASTO_C ${DECOMP}/src/blasto/*.c)
+list(REMOVE_ITEM BLASTO_C ${DECOMP}/src/blasto/bss.c ${DECOMP}/src/blasto/buffers.c)
+set(blasto_BSS_FLAGS --buffers) # buffers.c is laid out with the .bss blobs
+set(blasto_refs ${CMAKE_BINARY_DIR}/blasto_refs.asm)
+add_custom_command(
+    OUTPUT ${blasto_refs}
+    COMMAND Python3::Interpreter ${PORT}/tools/gen_exe_refs.py ${DECOMP} blasto ${blasto_refs}
+    DEPENDS ${PORT}/tools/gen_exe_refs.py ${BLASTO_C} ${DECOMP}/config/linker_syms.blasto.txt ${DECOMP}/config/blasto.yaml
+    COMMENT "Resolving the BLASTO data references")
+add_overlay(blasto BLASTO
+    ${BLASTO_C}
+    ${PORT}/src/overlay/blasto_gte.c
+    ${blasto_refs}
+)
+
 # ---- blasto.exe: the host ---------------------------------------------------
-add_executable(blasto WIN32 ${PORT}/src/host/main.c)
-target_link_libraries(blasto PRIVATE psx)
-set_target_properties(blasto PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
-set_target_properties(psx frontend blasto PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-add_dependencies(blasto frontend)
+# The target is blasto_host so that the BLASTO overlay can be blasto.dll.
+add_executable(blasto_host WIN32 ${PORT}/src/host/main.c)
+target_link_libraries(blasto_host PRIVATE psx)
+set_target_properties(blasto_host PROPERTIES OUTPUT_NAME blasto PDB_NAME blasto_host
+    LINK_FLAGS "/ENTRY:mainCRTStartup /MAP:$(OutDir)blasto_host.map")
+set_target_properties(psx frontend blasto blasto_host PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_dependencies(blasto_host frontend blasto)

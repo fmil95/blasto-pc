@@ -341,7 +341,7 @@ typedef struct
 typedef struct
 {
     u_long tag;
-    u_long code[1];
+    u_long code[2];
 } DR_PRIO;
 
 /* ---- TIM images ----------------------------------------------------- */
@@ -492,6 +492,7 @@ PSXAPI u_short LoadClut2(u_long *clut, int x, int y);
 PSXAPI void SetDrawMode(DR_MODE *p, int dfe, int dtd, int tpage, RECT *tw);
 PSXAPI void SetDrawTPage(DR_TPAGE *p, int dfe, int dtd, int tpage);
 PSXAPI void SetDrawArea(DR_AREA *p, RECT *r);
+PSXAPI void SetPriority(DR_PRIO *p, int pbc, int pbw);
 PSXAPI void SetDrawOffset(DR_OFFSET *p, u_short *ofs);
 PSXAPI void SetTexWindow(DR_TWIN *p, RECT *tw);
 PSXAPI void SetDrawMove(DR_MOVE *p, RECT *rect, int x, int y);

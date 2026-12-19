@@ -58,6 +58,10 @@ PSXAPI MATRIX *RotMatrixX(long r, MATRIX *m);
 PSXAPI MATRIX *RotMatrixY(long r, MATRIX *m);
 PSXAPI MATRIX *RotMatrixZ(long r, MATRIX *m);
 PSXAPI MATRIX *RotMatrixYXZ(SVECTOR *r, MATRIX *m);
+PSXAPI MATRIX *RotMatrixZYX(SVECTOR *r, MATRIX *m);
+PSXAPI void SetDQA(long a);
+PSXAPI void SetDQB(long b);
+PSXAPI void SetFogNear(long a, long h);
 PSXAPI MATRIX *ScaleMatrix(MATRIX *m, VECTOR *v);
 PSXAPI MATRIX *ScaleMatrixL(MATRIX *m, VECTOR *v);
 PSXAPI MATRIX *TransMatrix(MATRIX *m, VECTOR *v);
@@ -96,6 +100,10 @@ PSXAPI long SquareRoot12(long a);
 PSXAPI int rsin(int a);
 PSXAPI int rcos(int a);
 PSXAPI long ratan2(long y, long x);
+/* PsyQ's catan, renamed so that it cannot bind to the C library's complex
+ * catan when a file calls it undeclared. */
+PSXAPI long psx_catan(long a);
+#define catan psx_catan
 PSXAPI int csqrt(int a);
 PSXAPI void VectorNormal(VECTOR *v0, VECTOR *v1);
 PSXAPI void VectorNormalS(VECTOR *v0, SVECTOR *v1);

@@ -679,6 +679,41 @@ CdlFILE *CdSearchFile(CdlFILE *fp, char *name)
     return NULL;
 }
 
+/* Copies `size` bytes at `offset` of the disc file `name` into `dst`, the
+ * way the PS1 had them loaded in RAM. Returns 0 if the file is missing or
+ * too short. Does not touch the drive state the game sees. */
+PSXAPI int psx_read_disc_file(const char *name, uint32_t offset, void *dst, uint32_t size)
+{
+    CdlFILE file;
+    uint8_t data[2048];
+    uint8_t *out = dst;
+    int lba;
+
+    if (CdSearchFile(&file, (char *)name) == NULL || offset + size > file.size)
+    {
+        return 0;
+    }
+    lba = CdPosToInt(&file.pos) + (int)(offset / 2048);
+    offset %= 2048;
+    while (size > 0)
+    {
+        uint32_t n = 2048 - offset;
+        if (n > size)
+        {
+            n = size;
+        }
+        if (!read_data(lba++, data))
+        {
+            return 0;
+        }
+        memcpy(out, data + offset, n);
+        out += n;
+        size -= n;
+        offset = 0;
+    }
+    return 1;
+}
+
 /* ---- system ---------------------------------------------------------------------- */
 
 int CdInit(void)

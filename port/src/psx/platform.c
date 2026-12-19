@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <dbghelp.h>
 #include <ctype.h>
 #include <stdlib.h>
 #include <setjmp.h>
@@ -466,9 +467,20 @@ static void set_overlay_range(HMODULE module)
 
 static jmp_buf exec_jump;
 static char exec_name[16];
+static void *boot_block; /* the running overlay's copy of psx_boot_params */
+
+void psx_set_boot_block(void *block)
+{
+    boot_block = block;
+}
 
 void psx_run_executable(const char *name)
 {
+    if (boot_block != NULL)
+    {
+        memcpy(psx_boot_params, boot_block, sizeof(psx_boot_params));
+        boot_block = NULL;
+    }
     strncpy(exec_name, name, sizeof(exec_name) - 1);
     psx_log("exec %s\n", exec_name);
     longjmp(exec_jump, 1);
@@ -513,11 +525,173 @@ static void log_address(const char *what, uintptr_t addr)
     }
 }
 
+/* Log eip, the registers and the return addresses found on the stack
+ * (frame pointers are omitted, so these are candidates). */
+static void log_context(const CONTEXT *c, int max_returns)
+{
+    uintptr_t *sp = (uintptr_t *)c->Esp;
+    int found = 0;
+    int i;
+
+    log_address("eip", c->Eip);
+    psx_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x esp %08x ebp %08x\n", (unsigned)c->Eax,
+            (unsigned)c->Ebx, (unsigned)c->Ecx, (unsigned)c->Edx, (unsigned)c->Esi, (unsigned)c->Edi,
+            (unsigned)c->Esp, (unsigned)c->Ebp);
+    for (i = 0; i < 2048 && found < max_returns; i++)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        uintptr_t v;
+        if (IsBadReadPtr(&sp[i], 4))
+        {
+            break;
+        }
+        v = sp[i];
+        if (VirtualQuery((void *)v, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE)) &&
+            mbi.Type == MEM_IMAGE)
+        {
+            log_address("ret?", v);
+            found++;
+        }
+    }
+}
+
+/* Log the frames of a stopped thread's stack by name, walked with the
+ * PDBs' frame data (the code omits frame pointers). */
+static void log_stack(HANDLE thread, const CONTEXT *ctx)
+{
+    static int sym_ready;
+    HANDLE proc = GetCurrentProcess();
+    CONTEXT c = *ctx;
+    STACKFRAME64 f;
+    int i;
+
+    if (!sym_ready)
+    {
+        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
+        SymInitialize(proc, NULL, TRUE);
+        sym_ready = 1;
+    }
+    SymRefreshModuleList(proc);
+    memset(&f, 0, sizeof(f));
+    f.AddrPC.Offset = c.Eip;
+    f.AddrPC.Mode = AddrModeFlat;
+    f.AddrStack.Offset = c.Esp;
+    f.AddrStack.Mode = AddrModeFlat;
+    f.AddrFrame.Offset = c.Ebp;
+    f.AddrFrame.Mode = AddrModeFlat;
+    for (i = 0; i < 24 && StackWalk64(IMAGE_FILE_MACHINE_I386, proc, thread, &f, &c, NULL,
+                                      SymFunctionTableAccess64, SymGetModuleBase64, NULL);
+         i++)
+    {
+        char buf[sizeof(SYMBOL_INFO) + 256];
+        SYMBOL_INFO *s = (SYMBOL_INFO *)buf;
+        DWORD64 disp = 0;
+
+        s->SizeOfStruct = sizeof(SYMBOL_INFO);
+        s->MaxNameLen = 255;
+        if (SymFromAddr(proc, f.AddrPC.Offset, &disp, s))
+        {
+            psx_log("  %s+0x%x\n", s->Name, (unsigned)disp);
+        }
+        else
+        {
+            log_address("at", (uintptr_t)f.AddrPC.Offset);
+        }
+    }
+}
+
+/* With BLASTO_SAMPLE=<seconds>, log where the game thread is every so often:
+ * for finding where it waits when it hangs. */
+static DWORD WINAPI sampler(void *arg)
+{
+    DWORD ms = (DWORD)(uintptr_t)arg;
+
+    for (;;)
+    {
+        CONTEXT c;
+
+        Sleep(ms);
+        if (SuspendThread(game_thread) == (DWORD)-1)
+        {
+            return 0;
+        }
+        c.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(game_thread, &c))
+        {
+            psx_log("sample at vblank %u:\n", (unsigned)psx_vblank_count);
+            log_stack(game_thread, &c);
+        }
+        ResumeThread(game_thread);
+    }
+}
+
+static void start_sampler(void)
+{
+    const char *s = getenv("BLASTO_SAMPLE");
+
+    if (s != NULL && atof(s) > 0)
+    {
+        CreateThread(NULL, 0, sampler, (void *)(uintptr_t)(atof(s) * 1000), 0, NULL);
+    }
+}
+
+/* With BLASTO_WATCH=<overlay>+<offset>, e.g. blasto+0x57848, log every write
+ * to those 4 bytes of the overlay's image, with the writer's stack: a
+ * debug-register watchpoint on the game thread. */
+static uintptr_t watch_addr;
+
+static DWORD WINAPI set_watch(void *addr)
+{
+    CONTEXT c;
+
+    SuspendThread(game_thread);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(game_thread, &c))
+    {
+        c.Dr0 = (DWORD)(uintptr_t)addr;
+        c.Dr7 = addr != NULL ? 0x000D0001 : 0; /* local 0, on write, 4 bytes */
+        SetThreadContext(game_thread, &c);
+    }
+    ResumeThread(game_thread);
+    return 0;
+}
+
+static void arm_watch(const char *overlay, HMODULE module)
+{
+    const char *s = getenv("BLASTO_WATCH");
+    const char *plus = s != NULL ? strchr(s, '+') : NULL;
+    HANDLE t;
+
+    watch_addr = 0;
+    if (plus != NULL && (size_t)(plus - s) == strlen(overlay) && _strnicmp(s, overlay, plus - s) == 0)
+    {
+        watch_addr = (uintptr_t)module + strtoul(plus + 1, NULL, 0);
+        psx_log("watch: %s = %08x\n", s, (unsigned)watch_addr);
+    }
+    t = CreateThread(NULL, 0, set_watch, (void *)watch_addr, 0, NULL);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
 {
     CONTEXT *c = ep->ContextRecord;
-    uintptr_t *frame = (uintptr_t *)c->Ebp;
-    int i;
+
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && watch_addr != 0 && (c->Dr6 & 1))
+    {
+        static int hits;
+        psx_log("watch: %08x is now %08x, at vblank %u:\n", (unsigned)watch_addr, *(unsigned *)watch_addr,
+                (unsigned)psx_vblank_count);
+        log_context(c, 0);
+        log_stack(GetCurrentThread(), c);
+        c->Dr6 = 0;
+        if (++hits == 50)
+        {
+            c->Dr7 = 0;
+            psx_log("watch: 50 writes, stopped\n");
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
 
     psx_log("crash: exception %08x on thread %u\n", (unsigned)ep->ExceptionRecord->ExceptionCode,
             (unsigned)GetCurrentThreadId());
@@ -526,32 +700,9 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
         psx_log("  %s address %08x\n", ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                 (unsigned)ep->ExceptionRecord->ExceptionInformation[1]);
     }
-    log_address("eip", c->Eip);
-    psx_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x esp %08x ebp %08x\n", (unsigned)c->Eax,
-            (unsigned)c->Ebx, (unsigned)c->Ecx, (unsigned)c->Edx, (unsigned)c->Esi, (unsigned)c->Edi,
-            (unsigned)c->Esp, (unsigned)c->Ebp);
-    /* return addresses found on the stack (frame pointers are omitted) */
-    {
-        uintptr_t *sp = (uintptr_t *)c->Esp;
-        int found = 0;
-        for (i = 0; i < 2048 && found < 16; i++)
-        {
-            MEMORY_BASIC_INFORMATION mbi;
-            uintptr_t v;
-            if (IsBadReadPtr(&sp[i], 4))
-            {
-                break;
-            }
-            v = sp[i];
-            if (VirtualQuery((void *)v, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE)) &&
-                mbi.Type == MEM_IMAGE)
-            {
-                log_address("ret?", v);
-                found++;
-            }
-        }
-    }
-    (void)frame;
+    log_context(c, 16);
+    psx_log("stack:\n");
+    log_stack(GetCurrentThread(), c);
     ExitProcess(3);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -570,6 +721,7 @@ PSXAPI int psx_main(int argc, char **argv)
     psx_gte_init();
     init_boot_params();
     start_hardware();
+    start_sampler();
 
     strcpy(name, "FRONTEND");
     for (;;)
@@ -591,6 +743,7 @@ PSXAPI int psx_main(int argc, char **argv)
         }
         set_overlay_range(module);
         psx_log("running %s\n", dll);
+        arm_watch(name, module);
         if (setjmp(exec_jump) == 0)
         {
             entry();
