@@ -224,7 +224,8 @@ static void next_block(Voice *v)
 /* ---- envelope -------------------------------------------------------------- */
 
 /* One envelope step of the hardware: rate = shift and step, exponential and
- * decreasing modes as in the SPU. */
+ * decreasing modes as in the SPU. The decay and release registers hold the
+ * shift itself (their step is fixed at -8), not shift * 4. */
 static void env_step(Voice *v, int shift, int step, int exponential, int decrease)
 {
     int32_t cycles = 1 << (shift > 11 ? shift - 11 : 0);
@@ -265,7 +266,7 @@ static void env_tick(Voice *v)
         case ENV_DECAY:
         {
             int32_t sustain = ((a1 & 0x0F) + 1) * 0x800;
-            env_step(v, ((a1 >> 4) & 0x0F) * 4, -8, 1, 1);
+            env_step(v, (a1 >> 4) & 0x0F, -8, 1, 1);
             if (v->level <= sustain)
             {
                 v->phase = ENV_SUSTAIN;
@@ -281,7 +282,7 @@ static void env_tick(Voice *v)
             break;
         }
         case ENV_RELEASE:
-            env_step(v, (a2 & 0x1F) * 4, -8, (a2 >> 5) & 1, 1);
+            env_step(v, a2 & 0x1F, -8, (a2 >> 5) & 1, 1);
             if (v->level == 0)
             {
                 v->phase = ENV_OFF;

@@ -160,35 +160,43 @@ void SsVabClose(short vabid)
 
 /* ---- volumes and pitch ------------------------------------------------------- */
 
-static int pan_scale(int pan, int32_t *l, int32_t *r)
+static void pan_scale(int pan, int32_t *l, int32_t *r)
 {
-    if (pan <= 64)
+    if (pan < 64)
     {
-        *r = *r * pan / 64;
+        *r = *r * pan / 63;
     }
     else
     {
-        *l = *l * (127 - pan) / 64;
+        *l = *l * (127 - pan) / 63;
     }
-    return 0;
 }
 
-/* Raw SPU volume of a tone played at volume `v` (0..127) and pan `pan`. */
+/* SPU volume of a tone played at volume `v` (0..127) and pan `pan`, before
+ * the sequence volume, as libsnd's _SsVmKeyOnNow works it out: the VAB,
+ * program and tone volumes scale 0x3FFF, then the tone, program and note
+ * pans (the VAB header's pan is not used). */
 static void tone_volume(const Vab *vab, int prog, const VagAtr *t, int v, int pan, int32_t *lp, int32_t *rp)
 {
-    int32_t mix = vab->hdr.mvol * 43;
+    int32_t mix = v * (vab->hdr.mvol * 0x3FFF) / 16129;
     int32_t l, r;
 
-    mix = mix * vab->progs[prog].mvol / 127;
-    mix = mix * t->vol / 127;
-    mix = mix * v / 127;
+    mix = mix * vab->progs[prog].mvol * t->vol / 16129;
     l = r = mix;
-    pan_scale(vab->hdr.pan, &l, &r);
-    pan_scale(vab->progs[prog].mpan, &l, &r);
     pan_scale(t->pan, &l, &r);
+    pan_scale(vab->progs[prog].mpan, &l, &r);
     pan_scale(pan, &l, &r);
     *lp = l;
     *rp = r;
+}
+
+/* A sequence's notes: the sequence volume, then the square of the result
+ * (libsnd's volume curve; sound effects, SsVoKeyOn, play without either). */
+static int16_t seq_volume(int32_t base, int seq)
+{
+    int32_t v = base * seq / 127;
+
+    return (int16_t)(v * v / 0x3FFF);
 }
 
 /* SsVoKeyOn's left/right volumes as a volume and a pan, as libsnd does. */
@@ -304,7 +312,14 @@ static long key_on(int owner, int channel, int vabid, int prog, int note, int fi
         spu_voice_set_pitch(voice, tone_pitch(tone, note, fine, bend));
         spu_voice_set_adsr(voice, tone->adsr1, tone->adsr2);
         spu_voice_set_reverb(voice, (tone->mode & 4) != 0);
-        spu_voice_set_volume(voice, (int16_t)(l * seq_l / 127), (int16_t)(r * seq_r / 127));
+        if (owner == OWNER_VOKEY)
+        {
+            spu_voice_set_volume(voice, (int16_t)l, (int16_t)r);
+        }
+        else
+        {
+            spu_voice_set_volume(voice, seq_volume(l, seq_l), seq_volume(r, seq_r));
+        }
         spu_voice_key_on(voice);
         mask |= 1L << voice;
     }
@@ -596,8 +611,8 @@ static void track_apply_volume(int owner, const Track *t)
     {
         if (voice_use[i].owner == owner && !spu_voice_releasing(i))
         {
-            spu_voice_set_volume(i, (int16_t)(voice_use[i].base_l * t->vol_l / 127),
-                                 (int16_t)(voice_use[i].base_r * t->vol_r / 127));
+            spu_voice_set_volume(i, seq_volume(voice_use[i].base_l, t->vol_l),
+                                 seq_volume(voice_use[i].base_r, t->vol_r));
         }
     }
 }
