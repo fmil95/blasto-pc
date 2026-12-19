@@ -461,6 +461,11 @@ DRAWENV *GetDrawEnv(DRAWENV *env)
 DISPENV *PutDispEnv(DISPENV *env)
 {
     disp = *env;
+    psx_display_switched();
+    if (psx_trace_on)
+    {
+        psx_disp_time = psx_time();
+    }
     return env;
 }
 

@@ -13,6 +13,7 @@
 #include <psapi.h>
 
 int psx_trace_on;
+volatile double psx_disp_time;
 
 static CRITICAL_SECTION lock;
 static double start, last_frame;
@@ -96,12 +97,14 @@ int trace_vblank(void)
     slow = c.n[TR_FRAME] < 25 || c.max[TR_FRAME] > 0.1 || blanks < 55;
     psx_log("trace v%u%s: %d frames (longest %.0f) in %.0f, %u blanks | game ran %.0f, waited %.0f |"
             " %d tris %d rects %d lines %d fills | load %d, move %d, store %d (%.1f, longest %.1f),"
-            " scanout %d (%.1f) | present %.1f (longest %.1f) | blank late by up to %.1f | %u MB\n",
+            " scanout %d (%.1f) | present %.1f (longest %.1f) | new frame shown after %.1f (longest %.1f) |"
+            " blank late by up to %.1f | %u MB\n",
             (unsigned)psx_vblank_count, slow ? " SLOW" : "", c.n[TR_FRAME], c.max[TR_FRAME] * 1000, secs * 1000,
             (unsigned)blanks, (secs - c.t[TR_WAIT]) * 1000, c.t[TR_WAIT] * 1000, c.n[TR_TRI], c.n[TR_RECT],
             c.n[TR_LINE], c.n[TR_FILL], c.n[TR_LOAD], c.n[TR_MOVE], c.n[TR_STORE], c.t[TR_STORE] * 1000,
             c.max[TR_STORE] * 1000, c.n[TR_SCANOUT], c.t[TR_SCANOUT] * 1000, c.t[TR_PRESENT] * 1000,
-            c.max[TR_PRESENT] * 1000, c.max[TR_LATE] * 1000, (unsigned)(mem.WorkingSetSize >> 20));
+            c.max[TR_PRESENT] * 1000, c.n[TR_SHOW] ? c.t[TR_SHOW] * 1000 / c.n[TR_SHOW] : 0.0,
+            c.max[TR_SHOW] * 1000, c.max[TR_LATE] * 1000, (unsigned)(mem.WorkingSetSize >> 20));
     if (slow && normal_since && saved < 40)
     {
         saved++;

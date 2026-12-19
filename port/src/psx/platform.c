@@ -761,9 +761,41 @@ static void try_deliver(void)
     ResumeThread(game_thread);
 }
 
+/* PutDispEnv (game thread): the game has switched to a new frame. The
+ * hardware thread shows it at once, rather than at the next vertical blank. */
+static volatile LONG disp_switched;
+
+void psx_display_switched(void)
+{
+    InterlockedExchange(&disp_switched, 1);
+    SetEvent(hw_wake);
+}
+
+static void present_traced(void)
+{
+    double t0 = psx_time();
+
+    present();
+    trace_add(TR_PRESENT, psx_time() - t0);
+    if (psx_disp_time != 0)
+    {
+        trace_add(TR_SHOW, psx_time() - psx_disp_time);
+        psx_disp_time = 0;
+    }
+    if (trace_vblank())
+    {
+        save_slow_frame();
+    }
+}
+
+/* How long after a vertical blank the frame is shown when the game has not
+ * switched to a new one (it does so straight after the blank, when it does). */
+#define PRESENT_WAIT 0.004
+
 static DWORD WINAPI hw_thread(LPVOID unused)
 {
-    double next_vblank = FRAME_TIME;
+    double next_vblank = FRAME_TIME, present_at = 0;
+    int present_due = 0;
 
     create_window();
     SetEvent(hw_ready);
@@ -781,32 +813,42 @@ static DWORD WINAPI hw_thread(LPVOID unused)
         now = psx_time();
         if (now >= next_vblank)
         {
+            if (present_due)
+            {
+                /* the last blank's frame was not shown yet */
+                if (psx_trace_on)
+                    present_traced();
+                else
+                    present();
+            }
+            if (psx_trace_on)
+            {
+                trace_add(TR_LATE, now - next_vblank);
+            }
             next_vblank += FRAME_TIME;
             if (now - next_vblank > 0.1)
             {
                 next_vblank = now + FRAME_TIME; /* fell far behind */
             }
+            InterlockedExchange(&disp_switched, 0);
             InterlockedExchange(&vblank_due, 1);
-            if (psx_trace_on)
-            {
-                double t0 = psx_time();
-
-                trace_add(TR_LATE, t0 - (next_vblank - FRAME_TIME));
-                present();
-                trace_add(TR_PRESENT, psx_time() - t0);
-                if (trace_vblank())
-                {
-                    save_slow_frame();
-                }
-            }
-            else
-            {
-                present();
-            }
+            present_due = 1;
+            present_at = now + PRESENT_WAIT;
         }
         if (irq_pending())
         {
             try_deliver();
+        }
+        /* The game swaps frames right after the vertical blank it waited
+         * for: show the new frame then, as the PS1 starts showing it within
+         * that blank, instead of a whole frame later. */
+        if (present_due && (disp_switched || psx_time() >= present_at))
+        {
+            present_due = 0;
+            if (psx_trace_on)
+                present_traced();
+            else
+                present();
         }
     }
 }

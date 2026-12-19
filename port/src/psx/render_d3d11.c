@@ -1148,7 +1148,15 @@ static int make_swap(HWND hwnd, int w, int h)
     }
     if (SUCCEEDED(hr))
     {
+        IDXGIDevice1 *dxdev1 = NULL;
+
         IDXGIFactory2_MakeWindowAssociation(factory, hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+        /* at most one frame queued for the screen, not three: less delay */
+        if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice1, (void **)&dxdev1)))
+        {
+            IDXGIDevice1_SetMaximumFrameLatency(dxdev1, 1);
+            IDXGIDevice1_Release(dxdev1);
+        }
     }
     else
     {
