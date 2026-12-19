@@ -18,6 +18,13 @@ static int draw_ofs_x, draw_ofs_y;
 static int tpage_bits;       /* last E1 / texture-page bits */
 static DISPENV disp;
 static int disp_on;
+
+/* PutDispEnv switched the display: once the drawing the game does next is
+ * done, the hardware thread shows the frame. Blasto switches to the frame
+ * it finished and then draws into the other buffer; the front end switches
+ * to the buffer it is about to draw (a PS1 finishes that within the blank),
+ * so showing it at the switch itself would show it half drawn. */
+static int disp_switch_pending;
 static void (*drawsync_cb)(void);
 static volatile int drawsync_pending;
 
@@ -392,6 +399,11 @@ void DrawOTag(u_long *p)
         }
     }
     drawsync_pending = 1;
+    if (disp_switch_pending)
+    {
+        disp_switch_pending = 0;
+        psx_display_switched();
+    }
 }
 
 void DrawOTagEnv(u_long *p, DRAWENV *env)
@@ -461,7 +473,7 @@ DRAWENV *GetDrawEnv(DRAWENV *env)
 DISPENV *PutDispEnv(DISPENV *env)
 {
     disp = *env;
-    psx_display_switched();
+    disp_switch_pending = 1; /* shown after the frame's drawing (DrawOTag) */
     if (psx_trace_on)
     {
         psx_disp_time = psx_time();

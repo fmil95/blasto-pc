@@ -6,14 +6,16 @@
  * the ADSR envelope generator and per-voice volumes. CD audio (decoded XA
  * from cd.c) arrives through spu_cd_input and is mixed like the console's
  * CD input. The reverb unit runs the hardware's algorithm at 22050 Hz on
- * the voices with reverb on. Not emulated: noise, pitch modulation, the
- * gaussian interpolation filter (linear interpolation is used).
+ * the voices with reverb on. Samples are interpolated with the SPU's
+ * 4-point gaussian filter, its table rebuilt from its shape (see
+ * gauss_init). Not emulated: noise, pitch modulation.
  *
  * The game and hardware threads change voices while the audio thread
  * renders, so everything here is under one lock.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <math.h>
 #include <string.h>
 
 #include "psx_internal.h"
@@ -45,7 +47,7 @@ typedef struct
     uint32_t counter;    /* 12.12 position inside the decoded block */
     int16_t block[28];
     int16_t prev[2];     /* last two decoded samples, for the filter */
-    int16_t last;        /* last sample of the previous block, for interpolation */
+    int16_t hist[3];     /* last three samples of the previous block, for interpolation */
     int block_flags;
 
     /* envelope */
@@ -88,10 +90,13 @@ static uint32_t cd_rate = 37800;
 static int16_t cd_vol_l, cd_vol_r = 0;
 static int cd_mute;
 
+static void gauss_init(void);
+
 static void lock_init(void)
 {
     if (!lock_ready)
     {
+        gauss_init();
         InitializeCriticalSection(&lock);
         lock_ready = 1;
     }
@@ -421,6 +426,50 @@ static void reverb_step(int32_t in_l, int32_t in_r)
 
 /* ---- rendering ----------------------------------------------------------------- */
 
+/* The SPU's gaussian interpolation table. Its 512 entries are hardware
+ * data; this rebuilds them from the curve they sample: a gaussian with a
+ * standard deviation of 0.5658 samples, each set of four weights summing to
+ * 0x7F80 as the hardware's do (7F7Fh..7F81h); the width makes the centre
+ * weight the hardware's, 0x59B3. The other weights are close, not exact:
+ * the filter sounds as the hardware's, give or take a little. */
+static int16_t gauss[512];
+
+static void gauss_init(void)
+{
+    int i, k;
+
+    for (i = 0; i < 256; i++)
+    {
+        double x = i / 256.0, w[4], sum = 0;
+        int v[4], total = 0;
+
+        /* distances of the oldest, older, old and new samples */
+        static const double base[4] = {-1, 0, 1, 2};
+        for (k = 0; k < 4; k++)
+        {
+            double d = base[k] - x;
+            w[k] = exp(-d * d / (2 * 0.5658 * 0.5658));
+            sum += w[k];
+        }
+        for (k = 0; k < 4; k++)
+        {
+            v[k] = (int)(w[k] / sum * 0x7F80 + 0.5);
+            total += v[k];
+        }
+        v[1] += 0x7F80 - total;
+        gauss[0x0FF - i] = (int16_t)v[0];
+        gauss[0x1FF - i] = (int16_t)v[1];
+        gauss[0x100 + i] = (int16_t)v[2];
+        gauss[0x000 + i] = (int16_t)v[3];
+    }
+}
+
+/* Sample `k` of the voice's block, negative ones from the previous block. */
+static int32_t sample_at(const Voice *v, int k)
+{
+    return k >= 0 ? v->block[k] : v->hist[3 + k];
+}
+
 /* Renders `frames` stereo frames at 44100 Hz (audio thread). */
 void spu_render(int16_t *out, int frames)
 {
@@ -435,18 +484,21 @@ void spu_render(int16_t *out, int frames)
         for (i = 0; i < SPU_VOICES; i++)
         {
             Voice *v = &voices[i];
-            int idx, frac;
-            int32_t a, b, s;
+            int idx, g;
+            int32_t s;
 
             if (v->phase == ENV_OFF)
             {
                 continue;
             }
+            /* the four newest samples, interpolated between the middle two
+             * by bits 4..11 of the pitch counter, as the SPU does */
             idx = v->counter >> 12;
-            frac = v->counter & 0xFFF;
-            a = idx == 0 ? v->last : v->block[idx - 1];
-            b = v->block[idx];
-            s = a + (((b - a) * frac) >> 12);
+            g = (v->counter >> 4) & 0xFF;
+            s = (gauss[0x0FF - g] * sample_at(v, idx - 3)) >> 15;
+            s += (gauss[0x1FF - g] * sample_at(v, idx - 2)) >> 15;
+            s += (gauss[0x100 + g] * sample_at(v, idx - 1)) >> 15;
+            s += (gauss[0x000 + g] * sample_at(v, idx)) >> 15;
             env_tick(v);
             s = s * v->level >> 15;
             {
@@ -465,7 +517,9 @@ void spu_render(int16_t *out, int frames)
             while ((v->counter >> 12) >= 28)
             {
                 v->counter -= 28 << 12;
-                v->last = v->block[27];
+                v->hist[0] = v->block[25];
+                v->hist[1] = v->block[26];
+                v->hist[2] = v->block[27];
                 next_block(v);
             }
         }
@@ -573,7 +627,7 @@ void spu_voice_key_on(int v)
     p->repeat = p->start;
     p->counter = 0;
     p->prev[0] = p->prev[1] = 0;
-    p->last = 0;
+    memset(p->hist, 0, sizeof(p->hist));
     p->level = 0;
     p->env_counter = 0;
     p->phase = ENV_ATTACK;
