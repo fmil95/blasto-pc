@@ -10,6 +10,12 @@
 #include "libgte.h"
 
 /* ---- register loads ------------------------------------------------- */
+/* Registers by number, for code that moves them directly (mfc2, mtc2,
+ * cfc2, ctc2 in hand-written MIPS). */
+PSXAPI unsigned long psx_gte_mfc2(int r);
+PSXAPI void psx_gte_mtc2(int r, unsigned long v);
+PSXAPI unsigned long psx_gte_cfc2(int r);
+PSXAPI void psx_gte_ctc2(int r, unsigned long v);
 PSXAPI void psx_gte_ldv0(const void *v);
 PSXAPI void psx_gte_ldv1(const void *v);
 PSXAPI void psx_gte_ldv2(const void *v);

@@ -90,9 +90,16 @@ add_custom_command(
     COMMAND Python3::Interpreter ${PORT}/tools/gen_exe_refs.py ${DECOMP} blasto ${blasto_refs}
     DEPENDS ${PORT}/tools/gen_exe_refs.py ${BLASTO_C} ${DECOMP}/config/linker_syms.blasto.txt ${DECOMP}/config/blasto.yaml
     COMMENT "Resolving the BLASTO data references")
+# gtedraw.s, the hand-written GTE drawing, becomes C instruction by instruction.
+set(blasto_gte ${CMAKE_BINARY_DIR}/blasto_gte.c)
+add_custom_command(
+    OUTPUT ${blasto_gte}
+    COMMAND Python3::Interpreter ${PORT}/tools/mips2c.py ${DECOMP}/src/blasto/gtedraw.s ${blasto_gte}
+    DEPENDS ${PORT}/tools/mips2c.py ${DECOMP}/src/blasto/gtedraw.s
+    COMMENT "Translating gtedraw.s")
 add_overlay(blasto BLASTO
     ${BLASTO_C}
-    ${PORT}/src/overlay/blasto_gte.c
+    ${blasto_gte}
     ${blasto_refs}
 )
 

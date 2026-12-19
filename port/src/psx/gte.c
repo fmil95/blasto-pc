@@ -828,3 +828,230 @@ void psx_gte_set_rot_trans(const MATRIX *m)
     g.tr[1] = m->t[1];
     g.tr[2] = m->t[2];
 }
+
+/* ---- registers by number (mfc2/mtc2, cfc2/ctc2) ---------------------------------------- */
+/* For code that moves GTE registers directly, as hand-written MIPS does: the
+ * hardware's rules per register (sign extension, the SXYP push, IRGB/ORGB,
+ * LZCS/LZCR, H read back sign-extended, the FLAG summary bit). */
+
+static int32_t lzcs, lzcr = 32;
+static uint32_t res1;
+
+static uint32_t pack16(int32_t lo, int32_t hi)
+{
+    return ((uint32_t)(uint16_t)hi << 16) | (uint16_t)lo;
+}
+
+static int32_t orgb_part(int32_t ir)
+{
+    ir >>= 7;
+    return ir < 0 ? 0 : ir > 0x1F ? 0x1F : ir;
+}
+
+unsigned long psx_gte_mfc2(int r)
+{
+    switch (r)
+    {
+        case 0: case 2: case 4:
+            return pack16(g.v[r / 2][0], g.v[r / 2][1]);
+        case 1: case 3: case 5:
+            return (uint32_t)(int32_t)g.v[r / 2][2];
+        case 6:
+            return (uint32_t)g.rgbc[0] | g.rgbc[1] << 8 | g.rgbc[2] << 16 | (uint32_t)g.rgbc[3] << 24;
+        case 7:
+            return g.otz;
+        case 8: case 9: case 10: case 11:
+            return (uint32_t)(int32_t)(int16_t)g.ir[r - 8];
+        case 12: case 13: case 14:
+            return sxy_word(r - 12);
+        case 15:
+            return sxy_word(2);
+        case 16: case 17: case 18: case 19:
+            return g.sz[r - 16];
+        case 20: case 21: case 22:
+            return (uint32_t)g.rgb[r - 20][0] | g.rgb[r - 20][1] << 8 | g.rgb[r - 20][2] << 16 |
+                   (uint32_t)g.rgb[r - 20][3] << 24;
+        case 23:
+            return res1;
+        case 24: case 25: case 26: case 27:
+            return (uint32_t)g.mac[r - 24];
+        case 28: case 29:
+            return (uint32_t)(orgb_part(g.ir[1]) | orgb_part(g.ir[2]) << 5 | orgb_part(g.ir[3]) << 10);
+        case 30:
+            return (uint32_t)lzcs;
+        default:
+            return (uint32_t)lzcr;
+    }
+}
+
+void psx_gte_mtc2(int r, unsigned long v)
+{
+    switch (r)
+    {
+        case 0: case 2: case 4:
+            g.v[r / 2][0] = (int16_t)v;
+            g.v[r / 2][1] = (int16_t)(v >> 16);
+            break;
+        case 1: case 3: case 5:
+            g.v[r / 2][2] = (int16_t)v;
+            break;
+        case 6:
+            g.rgbc[0] = (uint8_t)v;
+            g.rgbc[1] = (uint8_t)(v >> 8);
+            g.rgbc[2] = (uint8_t)(v >> 16);
+            g.rgbc[3] = (uint8_t)(v >> 24);
+            break;
+        case 7:
+            g.otz = (uint16_t)v;
+            break;
+        case 8: case 9: case 10: case 11:
+            g.ir[r - 8] = (int16_t)v;
+            break;
+        case 12: case 13: case 14:
+            g.sxy[r - 12][0] = (int16_t)v;
+            g.sxy[r - 12][1] = (int16_t)(v >> 16);
+            break;
+        case 15:
+            push_sxy((int16_t)v, (int16_t)(v >> 16));
+            break;
+        case 16: case 17: case 18: case 19:
+            g.sz[r - 16] = (uint16_t)v;
+            break;
+        case 20: case 21: case 22:
+            g.rgb[r - 20][0] = (uint8_t)v;
+            g.rgb[r - 20][1] = (uint8_t)(v >> 8);
+            g.rgb[r - 20][2] = (uint8_t)(v >> 16);
+            g.rgb[r - 20][3] = (uint8_t)(v >> 24);
+            break;
+        case 23:
+            res1 = v;
+            break;
+        case 24: case 25: case 26: case 27:
+            g.mac[r - 24] = (int32_t)v;
+            break;
+        case 28:
+            g.ir[1] = (v & 0x1F) << 7;
+            g.ir[2] = ((v >> 5) & 0x1F) << 7;
+            g.ir[3] = ((v >> 10) & 0x1F) << 7;
+            break;
+        case 29:
+            break;
+        case 30:
+        {
+            uint32_t x = (int32_t)v < 0 ? ~v : v;
+            lzcs = (int32_t)v;
+            lzcr = 0;
+            while (lzcr < 32 && !(x & (0x80000000u >> lzcr)))
+            {
+                lzcr++;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static uint32_t matrix_word(int16_t m[3][3], int i)
+{
+    const int16_t *e = &m[0][0];
+    return i == 4 ? (uint32_t)(int32_t)e[8] : pack16(e[i * 2], e[i * 2 + 1]);
+}
+
+static void set_matrix_word(int16_t m[3][3], int i, uint32_t v)
+{
+    int16_t *e = &m[0][0];
+    e[i * 2] = (int16_t)v;
+    if (i < 4)
+    {
+        e[i * 2 + 1] = (int16_t)(v >> 16);
+    }
+}
+
+unsigned long psx_gte_cfc2(int r)
+{
+    switch (r)
+    {
+        case 0: case 1: case 2: case 3: case 4:
+            return matrix_word(g.rt, r);
+        case 5: case 6: case 7:
+            return (uint32_t)g.tr[r - 5];
+        case 8: case 9: case 10: case 11: case 12:
+            return matrix_word(g.llm, r - 8);
+        case 13: case 14: case 15:
+            return (uint32_t)g.bk[r - 13];
+        case 16: case 17: case 18: case 19: case 20:
+            return matrix_word(g.lcm, r - 16);
+        case 21: case 22: case 23:
+            return (uint32_t)g.fc[r - 21];
+        case 24:
+            return (uint32_t)g.ofx;
+        case 25:
+            return (uint32_t)g.ofy;
+        case 26:
+            return (uint32_t)(int32_t)(int16_t)g.h; /* read back sign-extended */
+        case 27:
+            return (uint32_t)(int32_t)g.dqa;
+        case 28:
+            return (uint32_t)g.dqb;
+        case 29:
+            return (uint32_t)(int32_t)g.zsf3;
+        case 30:
+            return (uint32_t)(int32_t)g.zsf4;
+        default:
+            return g.flag;
+    }
+}
+
+void psx_gte_ctc2(int r, unsigned long v)
+{
+    switch (r)
+    {
+        case 0: case 1: case 2: case 3: case 4:
+            set_matrix_word(g.rt, r, v);
+            break;
+        case 5: case 6: case 7:
+            g.tr[r - 5] = (int32_t)v;
+            break;
+        case 8: case 9: case 10: case 11: case 12:
+            set_matrix_word(g.llm, r - 8, v);
+            break;
+        case 13: case 14: case 15:
+            g.bk[r - 13] = (int32_t)v;
+            break;
+        case 16: case 17: case 18: case 19: case 20:
+            set_matrix_word(g.lcm, r - 16, v);
+            break;
+        case 21: case 22: case 23:
+            g.fc[r - 21] = (int32_t)v;
+            break;
+        case 24:
+            g.ofx = (int32_t)v;
+            break;
+        case 25:
+            g.ofy = (int32_t)v;
+            break;
+        case 26:
+            g.h = (uint16_t)v;
+            break;
+        case 27:
+            g.dqa = (int16_t)v;
+            break;
+        case 28:
+            g.dqb = (int32_t)v;
+            break;
+        case 29:
+            g.zsf3 = (int16_t)v;
+            break;
+        case 30:
+            g.zsf4 = (int16_t)v;
+            break;
+        default:
+            g.flag = v & 0x7FFFF000;
+            if (g.flag & 0x7F87E000)
+            {
+                g.flag |= 0x80000000;
+            }
+            break;
+    }
+}

@@ -84,6 +84,9 @@ static void trim(char *s)
 
 /* Disc image: first command-line argument, else "disc=" in blasto.ini. */
 static int dump_frames; /* dump=N: save the screen every N vertical blanks */
+/* boot=BLASTO (or BLASTO_BOOT=BLASTO): start in that executable instead of
+ * FRONTEND, as if the front end's new game had chosen it. */
+static char boot_exe[16] = "FRONTEND";
 
 static void load_config(int argc, char **argv)
 {
@@ -127,8 +130,17 @@ static void load_config(int argc, char **argv)
             {
                 dump_frames = atoi(line + 5);
             }
+            if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
+            {
+                strncpy(boot_exe, line + 5, sizeof(boot_exe) - 1);
+            }
         }
         fclose(f);
+    }
+    p = getenv("BLASTO_BOOT");
+    if (p != NULL && *p != 0)
+    {
+        strncpy(boot_exe, p, sizeof(boot_exe) - 1);
     }
     if (disc_path[0] == 0)
     {
@@ -500,6 +512,15 @@ static void init_boot_params(void)
     *(int32_t *)(p + 0x24) = 10;
     *(int32_t *)(p + 0x28) = 1;
     memcpy(p + 0x30, unk30, 12);
+    if (_stricmp(boot_exe, "FRONTEND") != 0)
+    {
+        /* What the front end changes before starting a new game: the
+         * executable, and its own "started once" flag. */
+        memset(p + 0x0C, 0, 12);
+        strncpy((char *)p + 0x0C, boot_exe, 11);
+        _strupr((char *)p + 0x0C);
+        *(int32_t *)(p + 0xA8) = 1;
+    }
 }
 
 /* ---- crash reports ---------------------------------------------------------- */
@@ -723,7 +744,7 @@ PSXAPI int psx_main(int argc, char **argv)
     start_hardware();
     start_sampler();
 
-    strcpy(name, "FRONTEND");
+    strcpy(name, boot_exe);
     for (;;)
     {
         for (i = 0; name[i] != 0; i++)
