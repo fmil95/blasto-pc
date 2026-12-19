@@ -336,6 +336,38 @@ static void play(HWND hwnd)
         MessageBoxA(hwnd, "Could not start blasto.exe.", "Blasto", MB_ICONERROR | MB_OK);
         return;
     }
+    /* Stay up, and so in the foreground, until the game's window exists:
+     * the game takes the foreground then, which Windows allows only while
+     * the process that started it has it. Closing at once handed the
+     * foreground back to the window behind (in fullscreen, where switching
+     * the display mode takes a while), so keys went there: Enter in the
+     * Explorer window the launcher was started from ran it again. */
+    AllowSetForegroundWindow(pi.dwProcessId);
+    {
+        /* messages keep flowing meanwhile: the game's display mode change
+         * waits for every window to take its WM_DISPLAYCHANGE */
+        DWORD until = GetTickCount() + 10000;
+        while ((LONG)(until - GetTickCount()) > 0)
+        {
+            MSG msg;
+            HWND game;
+
+            if (MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 50, QS_ALLINPUT) == WAIT_OBJECT_0)
+            {
+                break; /* the game quit */
+            }
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+            game = FindWindowA("BlastoPC", NULL);
+            if (game != NULL && IsWindowVisible(game))
+            {
+                break;
+            }
+        }
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     DestroyWindow(hwnd);
