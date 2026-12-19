@@ -45,6 +45,19 @@ void psx_log(const char *fmt, ...)
     }
 }
 
+static HWND window;
+static int display_changed; /* the fullscreen mode is set */
+
+/* Every way out of the game: puts the desktop's own display mode back. */
+static void quit(UINT code)
+{
+    if (display_changed)
+    {
+        ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+    }
+    ExitProcess(code);
+}
+
 void psx_fatal(const char *fmt, ...)
 {
     va_list ap;
@@ -54,8 +67,15 @@ void psx_fatal(const char *fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     psx_log("FATAL: %s\n", buf);
+    if (display_changed)
+    {
+        /* so that the message can be seen */
+        ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+        display_changed = 0;
+        ShowWindow(window, SW_MINIMIZE);
+    }
     MessageBoxA(NULL, buf, "Blasto", MB_ICONERROR | MB_OK);
-    ExitProcess(1);
+    quit(1);
 }
 
 /* ---- configuration -------------------------------------------------------- */
@@ -87,6 +107,19 @@ static int dump_frames; /* dump=N: save the screen every N vertical blanks */
 /* boot=BLASTO (or BLASTO_BOOT=BLASTO): start in that executable instead of
  * FRONTEND, as if the front end's new game had chosen it. */
 static char boot_exe[16] = "FRONTEND";
+
+/* Video settings (written by launcher.exe):
+ *   display=windowed | fullscreen | borderless
+ *   resolution=WIDTHxHEIGHT@HZ  window client size, or the fullscreen mode
+ *   renderer=software | hardware */
+enum
+{
+    DISPLAY_WINDOWED,
+    DISPLAY_FULLSCREEN,
+    DISPLAY_BORDERLESS
+};
+static int display_mode = DISPLAY_WINDOWED;
+static int res_w = 960, res_h = 720, res_hz = 0;
 
 static void load_config(int argc, char **argv)
 {
@@ -130,6 +163,35 @@ static void load_config(int argc, char **argv)
             {
                 dump_frames = atoi(line + 5);
             }
+            if (strncmp(line, "display=", 8) == 0)
+            {
+                if (_stricmp(line + 8, "fullscreen") == 0)
+                {
+                    display_mode = DISPLAY_FULLSCREEN;
+                }
+                else if (_stricmp(line + 8, "borderless") == 0)
+                {
+                    display_mode = DISPLAY_BORDERLESS;
+                }
+                else
+                {
+                    display_mode = DISPLAY_WINDOWED;
+                }
+            }
+            if (strncmp(line, "resolution=", 11) == 0)
+            {
+                int w = 0, h = 0, hz = 0;
+                if (sscanf(line + 11, "%dx%d@%d", &w, &h, &hz) >= 2 && w >= 320 && h >= 240)
+                {
+                    res_w = w;
+                    res_h = h;
+                    res_hz = hz;
+                }
+            }
+            if (strncmp(line, "renderer=", 9) == 0 && _stricmp(line + 9, "hardware") == 0)
+            {
+                psx_log("renderer: the hardware renderer is not implemented yet; using software\n");
+            }
             if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
             {
                 strncpy(boot_exe, line + 5, sizeof(boot_exe) - 1);
@@ -152,7 +214,6 @@ static void load_config(int argc, char **argv)
 
 /* ---- window (hardware thread) ---------------------------------------------- */
 
-static HWND window;
 static BITMAPINFO frame_info;
 static uint32_t frame_pixels[640 * 512];
 static int frame_w = 320, frame_h = 240;
@@ -185,18 +246,62 @@ static void paint(HDC dc)
     StretchDIBits(dc, x, y, w, h, 0, 0, frame_w, frame_h, frame_pixels, &frame_info, DIB_RGB_COLORS, SRCCOPY);
 }
 
+/* Exclusive fullscreen: switches the display to the chosen mode. */
+static int set_fullscreen_mode(void)
+{
+    DEVMODEA dm;
+
+    memset(&dm, 0, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    dm.dmPelsWidth = res_w;
+    dm.dmPelsHeight = res_h;
+    dm.dmBitsPerPel = 32;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    if (res_hz > 0)
+    {
+        dm.dmDisplayFrequency = res_hz;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    display_changed = ChangeDisplaySettingsExA(NULL, &dm, NULL, CDS_FULLSCREEN, NULL) == DISP_CHANGE_SUCCESSFUL;
+    return display_changed;
+}
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
+        case WM_ACTIVATEAPP:
+            /* give the desktop its mode back while the game is in the background */
+            if (display_mode == DISPLAY_FULLSCREEN)
+            {
+                if (wp)
+                {
+                    set_fullscreen_mode();
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, res_w, res_h, SWP_SHOWWINDOW);
+                }
+                else
+                {
+                    ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+                    display_changed = 0;
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (display_mode != DISPLAY_WINDOWED && LOWORD(lp) == HTCLIENT)
+            {
+                SetCursor(NULL);
+                return TRUE;
+            }
+            break;
         case WM_CLOSE:
-            ExitProcess(0);
+            quit(0);
             return 0;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000))
             {
-                ExitProcess(0);
+                quit(0);
             }
             psx_pad_key((int)wp, 1);
             return 0;
@@ -221,9 +326,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void create_window(void)
 {
     WNDCLASSA wc;
-    RECT rc = {0, 0, 960, 720};
+    RECT rc = {0, 0, res_w, res_h};
     DWORD style = WS_OVERLAPPEDWINDOW;
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+    DWORD ex = 0;
 
+    /* sizes are in real pixels: the resolution chosen is the one shown */
+    SetProcessDPIAware();
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleA(NULL);
@@ -231,10 +340,40 @@ static void create_window(void)
     wc.hIcon = LoadIcon(GetModuleHandleA(NULL), MAKEINTRESOURCE(1));
     wc.lpszClassName = "BlastoPC";
     RegisterClassA(&wc);
-    AdjustWindowRect(&rc, style, FALSE);
-    window = CreateWindowA("BlastoPC", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
-                           rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+    if (display_mode == DISPLAY_FULLSCREEN && !set_fullscreen_mode())
+    {
+        psx_log("display: %dx%d@%d is not available; using a window\n", res_w, res_h, res_hz);
+        display_mode = DISPLAY_WINDOWED;
+    }
+    if (display_mode == DISPLAY_FULLSCREEN)
+    {
+        style = WS_POPUP;
+        ex = WS_EX_TOPMOST;
+        x = y = 0;
+        SetRect(&rc, 0, 0, res_w, res_h);
+    }
+    else if (display_mode == DISPLAY_BORDERLESS)
+    {
+        /* the whole monitor at its own mode (the one the cursor is on) */
+        MONITORINFO mi;
+        POINT pt;
+
+        GetCursorPos(&pt);
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoA(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
+        style = WS_POPUP;
+        rc = mi.rcMonitor;
+        x = rc.left;
+        y = rc.top;
+    }
+    else
+    {
+        AdjustWindowRect(&rc, style, FALSE);
+    }
+    window = CreateWindowExA(ex, "BlastoPC", "Blasto", style, x, y, rc.right - rc.left, rc.bottom - rc.top, NULL,
+                             NULL, wc.hInstance, NULL);
     ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
 
     frame_info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     frame_info.bmiHeader.biPlanes = 1;
@@ -745,7 +884,7 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
     log_context(c, 16);
     psx_log("stack:\n");
     log_stack(GetCurrentThread(), c);
-    ExitProcess(3);
+    quit(3);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 

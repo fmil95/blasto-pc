@@ -111,3 +111,9 @@ set_target_properties(blasto_host PROPERTIES OUTPUT_NAME blasto PDB_NAME blasto_
     LINK_FLAGS "/ENTRY:mainCRTStartup /MAP:$(OutDir)blasto_host.map")
 set_target_properties(psx frontend blasto blasto_host PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_dependencies(blasto_host frontend blasto)
+
+# ---- launcher.exe: video settings, then blasto.exe ---------------------------
+add_executable(launcher WIN32 ${PORT}/src/launcher/main.c)
+target_link_libraries(launcher PRIVATE user32 gdi32 comctl32)
+set_target_properties(launcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_dependencies(launcher blasto_host)

@@ -1,0 +1,421 @@
+/*
+ * launcher.exe: picks the video settings, writes them to blasto.ini and starts
+ * blasto.exe.
+ *
+ * blasto.ini keys written here (the game reads them in platform.c):
+ *   display=windowed | fullscreen | borderless
+ *   resolution=WIDTHxHEIGHT@HZ
+ *   renderer=software | hardware
+ * Every other line of the file is kept as it is.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' "  \
+                        "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' " \
+                        "language='*'\"")
+
+enum
+{
+    ID_DISPLAY = 100,
+    ID_RESOLUTION,
+    ID_RENDERER,
+    ID_PLAY,
+    ID_QUIT
+};
+
+static const char *const display_keys[] = {"fullscreen", "windowed", "borderless"};
+static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderless"};
+static const char *const renderer_keys[] = {"software", "hardware"};
+static const char *const renderer_names[] = {"Software", "Hardware (not implemented yet)"};
+
+typedef struct Mode
+{
+    int w, h, hz;
+} Mode;
+
+static Mode modes[512];
+static int mode_count;
+
+static char ini_path[MAX_PATH];
+static char exe_dir[MAX_PATH];
+static HWND display_box, resolution_box, renderer_box;
+static HFONT ui_font;
+static int dpi = 96;
+
+static int scale(int v)
+{
+    return MulDiv(v, dpi, 96);
+}
+
+/* ---- display modes ------------------------------------------------------- */
+
+static int mode_cmp(const void *a, const void *b)
+{
+    const Mode *x = a, *y = b;
+
+    if (x->w != y->w)
+        return y->w - x->w;
+    if (x->h != y->h)
+        return y->h - x->h;
+    return y->hz - x->hz;
+}
+
+/* The modes the primary display offers in 32-bit colour, largest first. */
+static void list_modes(void)
+{
+    DEVMODEA dm;
+    DWORD i;
+    int j;
+
+    for (i = 0;; i++)
+    {
+        memset(&dm, 0, sizeof(dm));
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsExA(NULL, i, &dm, 0))
+        {
+            break;
+        }
+        if (dm.dmBitsPerPel != 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480)
+        {
+            continue;
+        }
+        for (j = 0; j < mode_count; j++)
+        {
+            if (modes[j].w == (int)dm.dmPelsWidth && modes[j].h == (int)dm.dmPelsHeight &&
+                modes[j].hz == (int)dm.dmDisplayFrequency)
+            {
+                break;
+            }
+        }
+        if (j == mode_count && mode_count < (int)(sizeof(modes) / sizeof(modes[0])))
+        {
+            modes[mode_count].w = dm.dmPelsWidth;
+            modes[mode_count].h = dm.dmPelsHeight;
+            modes[mode_count].hz = dm.dmDisplayFrequency;
+            mode_count++;
+        }
+    }
+    qsort(modes, mode_count, sizeof(Mode), mode_cmp);
+}
+
+/* ---- blasto.ini ------------------------------------------------------------ */
+
+static void ini_get(const char *key, char *out, int size)
+{
+    char line[1024];
+    size_t n = strlen(key);
+    FILE *f = fopen(ini_path, "r");
+
+    out[0] = 0;
+    if (f == NULL)
+    {
+        return;
+    }
+    while (fgets(line, sizeof(line), f) != NULL)
+    {
+        if (strncmp(line, key, n) == 0 && line[n] == '=')
+        {
+            char *e;
+            strncpy(out, line + n + 1, size - 1);
+            out[size - 1] = 0;
+            e = out + strlen(out);
+            while (e > out && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' '))
+            {
+                *--e = 0;
+            }
+        }
+    }
+    fclose(f);
+}
+
+/* Rewrites blasto.ini with the three video keys set, other lines kept. */
+static int ini_save(const char *display, const char *resolution, const char *renderer)
+{
+    static char text[64 * 1024];
+    char line[1024];
+    size_t len = 0;
+    FILE *f = fopen(ini_path, "r");
+
+    text[0] = 0;
+    if (f != NULL)
+    {
+        while (fgets(line, sizeof(line), f) != NULL)
+        {
+            if (strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
+                strncmp(line, "renderer=", 9) == 0)
+            {
+                continue;
+            }
+            if (len + strlen(line) + 2 >= sizeof(text))
+            {
+                break;
+            }
+            strcpy(text + len, line);
+            len += strlen(line);
+            if (len > 0 && text[len - 1] != '\n')
+            {
+                text[len++] = '\n';
+                text[len] = 0;
+            }
+        }
+        fclose(f);
+    }
+    f = fopen(ini_path, "w");
+    if (f == NULL)
+    {
+        return 0;
+    }
+    fputs(text, f);
+    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\n", display, resolution, renderer);
+    fclose(f);
+    return 1;
+}
+
+/* ---- window ------------------------------------------------------------------ */
+
+static int find_key(const char *const *keys, int n, const char *value, int fallback)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+    {
+        if (_stricmp(keys[i], value) == 0)
+        {
+            return i;
+        }
+    }
+    return fallback;
+}
+
+static void update_enabled(void)
+{
+    /* borderless covers the monitor at the desktop's own mode */
+    int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
+    EnableWindow(resolution_box, d != 2);
+}
+
+static void fill_controls(void)
+{
+    char value[64];
+    DEVMODEA cur;
+    int i, sel = 0;
+    Mode want = {0, 0, 0};
+
+    for (i = 0; i < 3; i++)
+    {
+        SendMessageA(display_box, CB_ADDSTRING, 0, (LPARAM)display_names[i]);
+    }
+    ini_get("display", value, sizeof(value));
+    SendMessageA(display_box, CB_SETCURSEL, find_key(display_keys, 3, value, 1), 0);
+
+    memset(&cur, 0, sizeof(cur));
+    cur.dmSize = sizeof(cur);
+    if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &cur))
+    {
+        want.w = cur.dmPelsWidth;
+        want.h = cur.dmPelsHeight;
+        want.hz = cur.dmDisplayFrequency;
+    }
+    ini_get("resolution", value, sizeof(value));
+    if (value[0] != 0)
+    {
+        sscanf(value, "%dx%d@%d", &want.w, &want.h, &want.hz);
+    }
+    /* the saved mode, else the same size at any rate, else the largest */
+    sel = -1;
+    for (i = 0; i < mode_count; i++)
+    {
+        char text[64];
+        snprintf(text, sizeof(text), "%d x %d @ %d Hz", modes[i].w, modes[i].h, modes[i].hz);
+        SendMessageA(resolution_box, CB_ADDSTRING, 0, (LPARAM)text);
+        if (modes[i].w == want.w && modes[i].h == want.h)
+        {
+            if (modes[i].hz == want.hz || sel < 0)
+            {
+                sel = i;
+            }
+        }
+    }
+    if (sel < 0)
+    {
+        sel = 0;
+    }
+    SendMessageA(resolution_box, CB_SETCURSEL, sel, 0);
+
+    for (i = 0; i < 2; i++)
+    {
+        SendMessageA(renderer_box, CB_ADDSTRING, 0, (LPARAM)renderer_names[i]);
+    }
+    ini_get("renderer", value, sizeof(value));
+    SendMessageA(renderer_box, CB_SETCURSEL, find_key(renderer_keys, 2, value, 0), 0);
+    update_enabled();
+}
+
+static void play(HWND hwnd)
+{
+    char resolution[64];
+    char exe[MAX_PATH];
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
+    int m = (int)SendMessageA(resolution_box, CB_GETCURSEL, 0, 0);
+    int r = (int)SendMessageA(renderer_box, CB_GETCURSEL, 0, 0);
+
+    if (m < 0 || m >= mode_count)
+    {
+        m = 0;
+    }
+    if (mode_count > 0)
+    {
+        snprintf(resolution, sizeof(resolution), "%dx%d@%d", modes[m].w, modes[m].h, modes[m].hz);
+    }
+    else
+    {
+        strcpy(resolution, "960x720@60");
+    }
+    if (!ini_save(display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r]))
+    {
+        MessageBoxA(hwnd, "Could not write blasto.ini.", "Blasto", MB_ICONERROR | MB_OK);
+        return;
+    }
+    snprintf(exe, sizeof(exe), "%sblasto.exe", exe_dir);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessA(exe, NULL, NULL, NULL, FALSE, 0, NULL, exe_dir, &si, &pi))
+    {
+        MessageBoxA(hwnd, "Could not start blasto.exe.", "Blasto", MB_ICONERROR | MB_OK);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    DestroyWindow(hwnd);
+}
+
+static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExA(0, cls, text, WS_CHILD | WS_VISIBLE | style, scale(x), scale(y), scale(w), scale(h),
+                             parent, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
+    SendMessageA(c, WM_SETFONT, (WPARAM)ui_font, TRUE);
+    return c;
+}
+
+static void create_controls(HWND hwnd)
+{
+    const DWORD combo = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
+    const int lx = 24, cx = 120, cw = 220, row = 34;
+    int y = 40;
+
+    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 140, 0);
+    add(hwnd, "STATIC", "Display", SS_LEFT, lx, y + 4, 90, 20, 0);
+    display_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_DISPLAY);
+    y += row;
+    add(hwnd, "STATIC", "Resolution", SS_LEFT, lx, y + 4, 90, 20, 0);
+    resolution_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 400, ID_RESOLUTION);
+    y += row;
+    add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
+    renderer_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_RENDERER);
+
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 164, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 164, 90, 28, ID_QUIT);
+    fill_controls();
+}
+
+static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+        case WM_CREATE:
+            create_controls(hwnd);
+            return 0;
+        case WM_COMMAND:
+            switch (LOWORD(wp))
+            {
+                case ID_DISPLAY:
+                    if (HIWORD(wp) == CBN_SELCHANGE)
+                    {
+                        update_enabled();
+                    }
+                    break;
+                case ID_PLAY:
+                case IDOK:
+                    play(hwnd);
+                    break;
+                case ID_QUIT:
+                case IDCANCEL:
+                    DestroyWindow(hwnd);
+                    break;
+            }
+            return 0;
+        case WM_CTLCOLORSTATIC:
+            SetBkMode((HDC)wp, TRANSPARENT);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
+{
+    WNDCLASSA wc;
+    NONCLIENTMETRICSA ncm;
+    RECT rc;
+    HWND hwnd;
+    HDC dc;
+    MSG msg;
+    char *p;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+
+    (void)prev;
+    (void)cmd;
+    SetProcessDPIAware();
+    dc = GetDC(NULL);
+    dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(NULL, dc);
+
+    GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
+    p = strrchr(exe_dir, '\\');
+    if (p != NULL)
+    {
+        p[1] = 0;
+    }
+    snprintf(ini_path, sizeof(ini_path), "%sblasto.ini", exe_dir);
+
+    InitCommonControls();
+    memset(&ncm, 0, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    ui_font = CreateFontIndirectA(&ncm.lfMessageFont);
+    list_modes();
+
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    wc.lpszClassName = "BlastoLauncher";
+    RegisterClassA(&wc);
+
+    SetRect(&rc, 0, 0, scale(376), scale(206));
+    AdjustWindowRect(&rc, style, FALSE);
+    hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                         rc.bottom - rc.top, NULL, NULL, inst, NULL);
+    ShowWindow(hwnd, show);
+
+    while (GetMessageA(&msg, NULL, 0, 0) > 0)
+    {
+        if (!IsDialogMessageA(hwnd, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+    return 0;
+}
