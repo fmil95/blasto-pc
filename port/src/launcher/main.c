@@ -26,6 +26,9 @@ enum
     ID_RESOLUTION,
     ID_RENDERER,
     ID_SCALE,
+    ID_PILLARBOX,
+    ID_DITHER,
+    ID_VSYNC,
     ID_PLAY,
     ID_QUIT
 };
@@ -48,6 +51,7 @@ static int mode_count;
 static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
 static HWND display_box, resolution_box, renderer_box, scale_box;
+static HWND pillarbox_check, dither_check, vsync_check;
 static HFONT ui_font;
 static int dpi = 96;
 
@@ -138,6 +142,11 @@ static void ini_get(const char *key, char *out, int size)
 }
 
 /* Rewrites blasto.ini with the video keys set, other lines kept. */
+static int checked(HWND c)
+{
+    return SendMessageA(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
 static int ini_save(const char *display, const char *resolution, const char *renderer, const char *scale_key)
 {
     static char text[64 * 1024];
@@ -151,7 +160,9 @@ static int ini_save(const char *display, const char *resolution, const char *ren
         while (fgets(line, sizeof(line), f) != NULL)
         {
             if (strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
-                strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0)
+                strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
+                strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
+                strncmp(line, "vsync=", 6) == 0)
             {
                 continue;
             }
@@ -175,7 +186,8 @@ static int ini_save(const char *display, const char *resolution, const char *ren
         return 0;
     }
     fputs(text, f);
-    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\n", display, resolution, renderer, scale_key);
+    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\npillarbox=%d\ndither=%d\nvsync=%d\n", display,
+            resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
     fclose(f);
     return 1;
 }
@@ -203,6 +215,8 @@ static void update_enabled(void)
     EnableWindow(resolution_box, d != 2);
     /* the software renderer draws at the PS1's own resolution */
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
+    /* the software renderer paints through GDI, which cannot wait for the refresh */
+    EnableWindow(vsync_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
 }
 
 static void fill_controls(void)
@@ -266,6 +280,14 @@ static void fill_controls(void)
     }
     ini_get("scale", value, sizeof(value));
     SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 4), 0); /* default: 4x */
+
+    /* all three on unless blasto.ini says 0 */
+    ini_get("pillarbox", value, sizeof(value));
+    SendMessageA(pillarbox_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
+    ini_get("dither", value, sizeof(value));
+    SendMessageA(dither_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
+    ini_get("vsync", value, sizeof(value));
+    SendMessageA(vsync_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
     update_enabled();
 }
 
@@ -333,7 +355,7 @@ static void create_controls(HWND hwnd)
     const int lx = 24, cx = 120, cw = 220, row = 34;
     int y = 40;
 
-    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 174, 0);
+    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 204, 0);
     add(hwnd, "STATIC", "Display", SS_LEFT, lx, y + 4, 90, 20, 0);
     display_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_DISPLAY);
     y += row;
@@ -345,9 +367,13 @@ static void create_controls(HWND hwnd)
     y += row;
     add(hwnd, "STATIC", "Internal res.", SS_LEFT, lx, y + 4, 90, 20, 0);
     scale_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 300, ID_SCALE);
+    y += row;
+    pillarbox_check = add(hwnd, "BUTTON", "Pillarboxing", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 100, 20, ID_PILLARBOX);
+    dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 136, y + 2, 100, 20, ID_DITHER);
+    vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 248, y + 2, 100, 20, ID_VSYNC);
 
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 198, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 198, 90, 28, ID_QUIT);
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 228, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 228, 90, 28, ID_QUIT);
     fill_controls();
 }
 
@@ -430,7 +456,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(240));
+    SetRect(&rc, 0, 0, scale(376), scale(270));
     AdjustWindowRect(&rc, style, FALSE);
     hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);

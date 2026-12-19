@@ -38,7 +38,7 @@ static void set_tpage(int t)
     {
         st.tex_mode = 2;
     }
-    st.dither = (t >> 9) & 1;
+    st.dither = (t >> 9) & 1 && psx_opt_dither;
 }
 
 static void set_clut(int c)
@@ -363,6 +363,7 @@ void DrawPrim(void *p)
 
     run_commands((const uint32_t *)p + 1, t->len);
 }
+
 
 void DrawOTag(u_long *p)
 {

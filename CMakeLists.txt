@@ -18,7 +18,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 add_compile_options(/W3 /utf-8 /GF- /Zi /Oy-)
-add_link_options(/DEBUG /MAP /OPT:REF /OPT:ICF)
+add_link_options(/DEBUG /MAP /OPT:REF /OPT:ICF /LARGEADDRESSAWARE:NO) # levgrid.c: pointers below 2 GB
 add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
 
 # ---- psx.dll: the native PsyQ replacement and platform layer -------------

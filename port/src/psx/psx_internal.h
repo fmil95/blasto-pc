@@ -85,6 +85,11 @@ typedef struct
 /* hardware: try the Direct3D 11 backend, drawing VRAM at `scale` times its
  * size; falls back to software. Returns 1 when the hardware backend runs. */
 int render_init(int hardware, int scale);
+
+/* blasto.ini video options (platform.c) */
+extern int psx_opt_pillarbox; /* pillarbox=: 1 keeps 4:3 with bars, 0 stretches to the window */
+extern int psx_opt_dither;    /* dither=: 0 turns off the PS1's dithering of shaded polygons */
+extern int psx_opt_vsync;     /* vsync=: 1 waits for the monitor's refresh (hardware renderer) */
 int render_is_hardware(void);
 void render_fill(int x, int y, int w, int h, uint16_t color);
 void render_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);

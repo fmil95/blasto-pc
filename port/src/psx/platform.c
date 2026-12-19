@@ -122,6 +122,9 @@ static int display_mode = DISPLAY_WINDOWED;
 static int res_w = 960, res_h = 720, res_hz = 0;
 static int render_hw = 1;    /* renderer=hardware (the default) or software */
 static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the screen */
+int psx_opt_pillarbox = 1;
+int psx_opt_dither = 1;
+int psx_opt_vsync = 1;
 static double mouse_speed = 1.0; /* mouse_sensitivity= */
 static int mouse_invert;         /* mouse_invert=1: pushing the mouse forward looks down */
 
@@ -200,6 +203,18 @@ static void load_config(int argc, char **argv)
             {
                 render_scale = atoi(line + 6);
             }
+            if (strncmp(line, "pillarbox=", 10) == 0)
+            {
+                psx_opt_pillarbox = atoi(line + 10) != 0;
+            }
+            if (strncmp(line, "dither=", 7) == 0)
+            {
+                psx_opt_dither = atoi(line + 7) != 0;
+            }
+            if (strncmp(line, "vsync=", 6) == 0)
+            {
+                psx_opt_vsync = atoi(line + 6) != 0;
+            }
             if (strncmp(line, "mouse_invert=", 13) == 0)
             {
                 mouse_invert = atoi(line + 13) != 0;
@@ -242,9 +257,9 @@ static void paint(HDC dc)
     GetClientRect(window, &rc);
     cw = rc.right;
     ch = rc.bottom;
-    /* 4:3, centred */
+    /* 4:3, centred, unless pillarbox=0 */
     w = cw;
-    h = cw * 3 / 4;
+    h = psx_opt_pillarbox ? cw * 3 / 4 : ch;
     if (h > ch)
     {
         h = ch;

@@ -1260,7 +1260,7 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
     if (on && w > 0 && h > 0)
     {
         /* 4:3, centred */
-        int vw = cw, vh = cw * 3 / 4, vx, vy;
+        int vw = cw, vh = psx_opt_pillarbox ? cw * 3 / 4 : ch, vx, vy;
         D3D11_RECT sc;
         Consts c;
 
@@ -1290,6 +1290,6 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
         run_pass(ps_present, &sc);
     }
     save_back();
-    IDXGISwapChain1_Present(swap, 0, 0);
+    IDXGISwapChain1_Present(swap, psx_opt_vsync ? 1 : 0, 0);
     LeaveCriticalSection(&lock);
 }

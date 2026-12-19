@@ -21,6 +21,8 @@ the CPU does:
   pc_null_page; every other address is a real pointer;
 - the GTE is the port's (gte.c): mtc2/mfc2/ctc2/cfc2/lwc2/swc2 move its
   registers by number, and each command calls psx_gte_op;
+- an ordering-table slot (`andi rd, rs, 0x1FFC`) past the table's far end
+  is clamped to the far end instead of wrapping to the near end;
 - ordering-table links made from a primitive's address (`and rd, prim,
   0xFFFFFF` stored into an OT entry) use psx_link, as libgpu does.
 
@@ -323,6 +325,12 @@ def emit_insn(ins, fname, nxt):
     if op in ("andi", "ori", "xori"):
         v, sym = imm(a[2], signed=False)
         assert sym is None, ins.line
+        if op == "andi" and v & 0xFFFF == 0x1FFC:
+            # An ordering-table slot (2048 entries): depth past the far end
+            # wrapped around to the nearest slots, so distant ground drawn in
+            # a cutscene landed on top of everything as thin lines. Clamped
+            # to the farthest slot on PC.
+            return f"{d} = (s32){s} >= 0x2000 ? 0x1FFCu : {s} & 0x1FFCu;"
         return f"{d} = {s} {dict(andi='&', ori='|', xori='^')[op]} 0x{v & 0xFFFF:X}u;"
     if op == "slti":
         v, _ = imm(a[2])
