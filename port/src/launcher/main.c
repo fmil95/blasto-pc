@@ -210,9 +210,6 @@ static int find_key(const char *const *keys, int n, const char *value, int fallb
 
 static void update_enabled(void)
 {
-    /* borderless covers the monitor at the desktop's own mode */
-    int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
-    EnableWindow(resolution_box, d != 2);
     /* the software renderer draws at the PS1's own resolution */
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* the software renderer paints through GDI, which cannot wait for the refresh */

@@ -109,7 +109,7 @@ card image, which PS1 emulators can also read.
 | --- | --- | --- |
 | `disc` | Path to the `.bin` or `.cue` | Required |
 | `display` | `windowed`, `fullscreen` or `borderless` | `windowed` |
-| `resolution` | `WIDTHxHEIGHT@HZ`, for example `1920x1080@60` | `960x720` |
+| `resolution` | `WIDTHxHEIGHT@HZ`, for example `1920x1080@60`: the window's size, or the monitor's mode in fullscreen and borderless | `960x720` |
 | `renderer` | `hardware` (Direct3D 11) or `software` | `hardware` |
 | `scale` | Internal resolution of the hardware renderer: `1` to `8` times the PS1's, or `0` to follow the screen | `4` |
 | `pillarbox` | `1` keeps the 4:3 picture; `0` stretches it to the window | `1` |
@@ -122,8 +122,10 @@ card image, which PS1 emulators can also read.
 The game runs at 30 frames a second, as on the PS1. Those frames can only be
 shown evenly when the monitor runs at 60 or 120 Hz. At other rates, such as
 75 or 144 Hz, some frames stay on screen longer than others and motion
-stutters. Use `display=fullscreen` with a 60 Hz `resolution`, for example
-`1920x1080@60`, to switch the monitor to 60 Hz while you play.
+stutters. Use `display=fullscreen` or `display=borderless` with a 60 Hz
+`resolution`, for example `1920x1080@60`, to switch the monitor to 60 Hz while
+you play. Fullscreen gives the desktop its own mode back whenever you switch
+away from the game; borderless keeps the game's mode until the game closes.
 
 The game writes problems and crashes to `blasto.log` next to `blasto.exe`.
 Include it when you report an issue.

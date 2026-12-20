@@ -111,7 +111,8 @@ static char boot_exe[16] = "FRONTEND";
 
 /* Video settings (written by launcher.exe):
  *   display=windowed | fullscreen | borderless
- *   resolution=WIDTHxHEIGHT@HZ  window client size, or the fullscreen mode
+ *   resolution=WIDTHxHEIGHT@HZ  window client size, or the monitor's mode in fullscreen
+ *                               and borderless
  *   renderer=software | hardware */
 enum
 {
@@ -121,6 +122,7 @@ enum
 };
 static int display_mode = DISPLAY_WINDOWED;
 static int res_w = 960, res_h = 720, res_hz = 0;
+static int res_given; /* resolution= was in the settings */
 static int render_hw = 1;    /* renderer=hardware (the default) or software */
 static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the screen */
 int psx_opt_pillarbox = 1;
@@ -194,6 +196,7 @@ static void load_config(int argc, char **argv)
                     res_w = w;
                     res_h = h;
                     res_hz = hz;
+                    res_given = 1;
                 }
             }
             if (strncmp(line, "renderer=", 9) == 0)
@@ -531,11 +534,29 @@ static void create_window(void)
     }
     else if (display_mode == DISPLAY_BORDERLESS)
     {
-        /* the whole monitor at its own mode (the one the cursor is on) */
+        /* The whole monitor (the one the cursor is on), at the desktop's mode, or in the chosen one
+           on the main monitor. Unlike fullscreen, the mode stays while the game is in the
+           background, so switching away is quick. */
         MONITORINFO mi;
         POINT pt;
+        DEVMODEA cur;
 
         GetCursorPos(&pt);
+        memset(&cur, 0, sizeof(cur));
+        cur.dmSize = sizeof(cur);
+        if (res_given && EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &cur) &&
+            (cur.dmPelsWidth != (DWORD)res_w || cur.dmPelsHeight != (DWORD)res_h ||
+             (res_hz > 0 && cur.dmDisplayFrequency != (DWORD)res_hz)))
+        {
+            if (set_fullscreen_mode())
+            {
+                pt.x = pt.y = 0;
+            }
+            else
+            {
+                psx_log("display: %dx%d@%d is not available; using the desktop's mode\n", res_w, res_h, res_hz);
+            }
+        }
         mi.cbSize = sizeof(mi);
         GetMonitorInfoA(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
         style = WS_POPUP;
@@ -1219,7 +1240,7 @@ PSXAPI int psx_main(int argc, char **argv)
     if (render_scale <= 0)
     {
         /* VRAM drawn at about the height it is shown at */
-        int h = display_mode == DISPLAY_BORDERLESS ? GetSystemMetrics(SM_CYSCREEN) : res_h;
+        int h = display_mode == DISPLAY_BORDERLESS && !res_given ? GetSystemMetrics(SM_CYSCREEN) : res_h;
         render_scale = (h + 239) / 240;
     }
     render_init(render_hw, render_scale);
