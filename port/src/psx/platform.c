@@ -795,15 +795,21 @@ static void present_traced(void)
 
 static DWORD WINAPI hw_thread(LPVOID unused)
 {
-    double next_vblank = FRAME_TIME, present_at = 0;
+    double next_vblank = FRAME_TIME, present_at = 0, last_tick = 0;
     int present_due = 0;
 
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     create_window();
+    if (psx_opt_vsync)
+    {
+        vsync_start(window, hw_wake);
+    }
     SetEvent(hw_ready);
     for (;;)
     {
         MSG msg;
         double now;
+        int tick;
 
         MsgWaitForMultipleObjects(1, &hw_wake, FALSE, 1, QS_ALLINPUT);
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
@@ -812,7 +818,20 @@ static DWORD WINAPI hw_thread(LPVOID unused)
             DispatchMessageA(&msg);
         }
         now = psx_time();
-        if (now >= next_vblank)
+        /* The blank: the monitor's when it can be followed (vsync.c), so
+         * frames reach the screen two refreshes apart; else the timer's.
+         * A blank of the monitor's that goes missing is made up a little
+         * late. */
+        if (vsync_ticking())
+        {
+            tick = vsync_take_tick() ? now - last_tick > 0.008 : now >= next_vblank + 0.004;
+        }
+        else
+        {
+            vsync_take_tick();
+            tick = now >= next_vblank;
+        }
+        if (tick)
         {
             if (present_due && !psx_gpu_switch_drawing())
             {
@@ -824,13 +843,21 @@ static DWORD WINAPI hw_thread(LPVOID unused)
             }
             if (psx_trace_on)
             {
-                trace_add(TR_LATE, now - next_vblank);
+                trace_add(TR_LATE, now > next_vblank ? now - next_vblank : 0);
             }
-            next_vblank += FRAME_TIME;
-            if (now - next_vblank > 0.1)
+            if (vsync_ticking())
             {
-                next_vblank = now + FRAME_TIME; /* fell far behind */
+                next_vblank = now + FRAME_TIME;
             }
+            else
+            {
+                next_vblank += FRAME_TIME;
+                if (now - next_vblank > 0.1)
+                {
+                    next_vblank = now + FRAME_TIME; /* fell far behind */
+                }
+            }
+            last_tick = now;
             InterlockedExchange(&disp_switched, 0);
             InterlockedExchange(&vblank_due, 1);
             present_due = 1;

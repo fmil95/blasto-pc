@@ -27,7 +27,12 @@ extern volatile uint32_t psx_vblank_count;
 double psx_time(void);
 void psx_gpu_frame_drawn(void); /* libgpu.c: drawing after a switch is done */
 int psx_gpu_switch_drawing(void); /* libgpu.c: the game is drawing the frame it switched to */
-void psx_display_switched(void); /* platform.c: PutDispEnv switched the display */
+void psx_display_switched(void);
+
+/* vsync.c: the monitor's vertical blanks (set `wake` at each one taken). */
+void vsync_start(void *window, void *wake);
+int vsync_ticking(void);   /* the monitor's blanks can clock the game's */
+int vsync_take_tick(void); /* a blank came since the last call */ /* platform.c: PutDispEnv switched the display */
 
 /* trace.c: the performance tracer (trace=1) */
 enum { TR_FRAME, TR_WAIT, TR_TRI, TR_RECT, TR_LINE, TR_FILL, TR_LOAD, TR_MOVE, TR_STORE, TR_SCANOUT, TR_PRESENT, TR_LATE, TR_SHOW, TR_COUNT };

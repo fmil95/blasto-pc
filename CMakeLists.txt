@@ -31,6 +31,7 @@ add_library(psx SHARED
     ${PORT}/src/psx/render_soft.c
     ${PORT}/src/psx/render_d3d11.c
     ${PORT}/src/psx/trace.c
+    ${PORT}/src/psx/vsync.c
     ${PORT}/src/psx/gte.c
     ${PORT}/src/psx/libgte.c
     ${PORT}/src/psx/cd.c
