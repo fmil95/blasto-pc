@@ -400,7 +400,7 @@ long open(char *path, unsigned long mode)
     first = find_file(port, name);
     if ((mode & FCREAT) && first < 0)
     {
-        int blocks = (int)(mode >> 16), b, prev = -1, got = 0;
+        int blocks = (int)(mode >> 16), b, got = 0;
         int chain[BLOCKS];
         if (blocks <= 0)
         {
@@ -431,11 +431,11 @@ long open(char *path, unsigned long mode)
                 strncpy(e.name, name, 20);
             }
             dir_write(port, chain[i], &e);
-            prev = chain[i];
         }
-        (void)prev;
+        /* The BIOS create call opens the new file: the game closes the
+         * handle it gets back, and takes a failure as no file made. */
+        first = chain[0];
         psx_events_deliver(SwCARD, EvSpIOE);
-        return -1; /* the BIOS create call does not leave the file open */
     }
     if (first < 0)
     {
