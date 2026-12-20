@@ -158,6 +158,7 @@ __declspec(dllexport) void overlay_entry(void)
     psx_prim_base = (u_char *)&__ImageBase;
     memcpy(D_80010000, BOOT_PARAMS, 0x100);
     psx_set_boot_block(D_80010000);
+    psx_set_low_ram(D_80010000 + 0x100);
     load_exe_refs();
     func_80038E14(0, NULL);
 }

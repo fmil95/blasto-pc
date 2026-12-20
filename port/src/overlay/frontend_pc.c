@@ -6,6 +6,7 @@
 /* no windows.h: it clashes with the PsyQ names */
 #include "common.h"
 #include "psyq.h"
+#include "psxpc.h"
 #include "../../../decomp/src/engine/script.h"
 
 extern char __ImageBase; /* start of this DLL, from the linker */
@@ -35,5 +36,6 @@ __declspec(dllexport) void overlay_entry(void)
 {
     psx_prim_base = (u_char *)&__ImageBase;
     D_80083C1C = null_ot;
+    psx_set_low_ram(D_80010100);
     overlay_main();
 }

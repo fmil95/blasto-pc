@@ -23,6 +23,14 @@ PSXAPI int psx_read_disc_file(const char *name, unsigned int offset, void *dst, 
  * psx_boot_params when the next executable starts. */
 PSXAPI void psx_set_boot_block(void *block);
 
+/* The rest of low RAM, 0x80010100-0x80034800 on the PS1 (0x24700 bytes):
+ * each executable hands the next one data there (a loaded save, the
+ * game to be saved), since loading an executable left it alone. An
+ * overlay names its copy at its start: it gets what the last executable
+ * left, and what it leaves is kept when the next one starts. */
+#define PSX_LOW_RAM_SIZE 0x24700
+PSXAPI void psx_set_low_ram(void *block);
+
 /* How far the mouse moved since the last call, turned into view angles
  * (4096 to a full turn) for aiming, in the game's own sense: yaw positive
  * to the right, pitch as the pad adds it (the pad's aim is inverted). Movement older than a few frames is dropped, so aiming

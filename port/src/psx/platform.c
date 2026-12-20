@@ -15,6 +15,7 @@
 
 #include "psx_internal.h"
 #include "psxpc.h"
+#include "psxpc.h"
 
 /* ---- memory the PS1 had at fixed addresses -------------------------------- */
 
@@ -922,12 +923,26 @@ void psx_set_boot_block(void *block)
     boot_block = block;
 }
 
+static void *low_ram;                           /* the running overlay's copy */
+static unsigned char kept_low_ram[PSX_LOW_RAM_SIZE]; /* between executables */
+
+void psx_set_low_ram(void *block)
+{
+    memcpy(block, kept_low_ram, sizeof(kept_low_ram));
+    low_ram = block;
+}
+
 void psx_run_executable(const char *name)
 {
     if (boot_block != NULL)
     {
         memcpy(psx_boot_params, boot_block, sizeof(psx_boot_params));
         boot_block = NULL;
+    }
+    if (low_ram != NULL)
+    {
+        memcpy(kept_low_ram, low_ram, sizeof(kept_low_ram));
+        low_ram = NULL;
     }
     strncpy(exec_name, name, sizeof(exec_name) - 1);
     psx_log("exec %s\n", exec_name);
