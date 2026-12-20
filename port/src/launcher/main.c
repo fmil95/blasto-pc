@@ -3,6 +3,7 @@
  * blasto.exe.
  *
  * blasto.ini keys written here (the game reads them in platform.c):
+ *   disc=PATH of the Blasto (USA) .bin or .cue, asked for when it is not found
  *   display=windowed | fullscreen | borderless
  *   resolution=WIDTHxHEIGHT@HZ
  *   renderer=software | hardware
@@ -12,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,7 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' "  \
                         "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' " \
                         "language='*'\"")
+#pragma comment(lib, "comdlg32.lib")
 
 enum
 {
@@ -147,7 +150,8 @@ static int checked(HWND c)
     return SendMessageA(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
-static int ini_save(const char *display, const char *resolution, const char *renderer, const char *scale_key)
+static int ini_save(const char *disc, const char *display, const char *resolution, const char *renderer,
+                    const char *scale_key)
 {
     static char text[64 * 1024];
     char line[1024];
@@ -159,7 +163,7 @@ static int ini_save(const char *display, const char *resolution, const char *ren
     {
         while (fgets(line, sizeof(line), f) != NULL)
         {
-            if (strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
+            if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
                 strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
                 strncmp(line, "vsync=", 6) == 0)
@@ -186,6 +190,10 @@ static int ini_save(const char *display, const char *resolution, const char *ren
         return 0;
     }
     fputs(text, f);
+    if (disc[0] != 0)
+    {
+        fprintf(f, "disc=%s\n", disc);
+    }
     fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\npillarbox=%d\ndither=%d\nvsync=%d\n", display,
             resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
     fclose(f);
@@ -288,8 +296,89 @@ static void fill_controls(void)
     update_enabled();
 }
 
+/* ---- disc image -------------------------------------------------------------- */
+
+/* Whether the disc image exists; a relative path is taken from the game's folder, as the game does. */
+static int disc_found(const char *disc)
+{
+    char path[MAX_PATH];
+    char name[MAX_PATH];
+    size_t n;
+    DWORD a;
+
+    /* quotes around the path are allowed, as in the game */
+    while (*disc == ' ' || *disc == '"')
+    {
+        disc++;
+    }
+    snprintf(name, sizeof(name), "%s", disc);
+    n = strlen(name);
+    while (n > 0 && (name[n - 1] == '"' || name[n - 1] == ' '))
+    {
+        name[--n] = 0;
+    }
+    disc = name;
+    if (disc[0] == 0)
+    {
+        return 0;
+    }
+    if (disc[0] == '\\' || disc[0] == '/' || (disc[0] != 0 && disc[1] == ':'))
+    {
+        snprintf(path, sizeof(path), "%s", disc);
+    }
+    else
+    {
+        snprintf(path, sizeof(path), "%s%s", exe_dir, disc);
+    }
+    a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Says the disc image was not found and lets the player pick it. 0 if they gave up. */
+static int ask_for_disc(HWND hwnd, char *disc, int size)
+{
+    char msg[MAX_PATH + 512];
+    OPENFILENAMEA ofn;
+    char file[MAX_PATH];
+
+    if (disc[0] == 0)
+    {
+        snprintf(msg, sizeof(msg),
+                 "Blasto needs an image of your own Blasto (USA) PlayStation disc, as a .bin or .cue file.\n\n"
+                 "Choose OK to look for it.");
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg),
+                 "The disc image was not found:\n\n%s\n\n"
+                 "Blasto needs an image of your own Blasto (USA) PlayStation disc, as a .bin or .cue file.\n\n"
+                 "Choose OK to look for it.",
+                 disc);
+    }
+    if (MessageBoxA(hwnd, msg, "Blasto", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
+    {
+        return 0;
+    }
+    file[0] = 0;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "Blasto disc image (*.bin, *.cue)\0*.bin;*.cue\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = sizeof(file);
+    ofn.lpstrTitle = "Find your Blasto (USA) disc image";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameA(&ofn))
+    {
+        return 0;
+    }
+    snprintf(disc, size, "%s", file);
+    return 1;
+}
+
 static void play(HWND hwnd)
 {
+    char disc[MAX_PATH];
     char resolution[64];
     char exe[MAX_PATH];
     STARTUPINFOA si;
@@ -320,7 +409,12 @@ static void play(HWND hwnd)
     {
         strcpy(resolution, "960x720@60");
     }
-    if (!ini_save(display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r], scale_keys[s < 0 ? 0 : s]))
+    ini_get("disc", disc, sizeof(disc));
+    if (!disc_found(disc) && !ask_for_disc(hwnd, disc, sizeof(disc)))
+    {
+        return;
+    }
+    if (!ini_save(disc, display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r], scale_keys[s < 0 ? 0 : s]))
     {
         MessageBoxA(hwnd, "Could not write blasto.ini.", "Blasto", MB_ICONERROR | MB_OK);
         return;

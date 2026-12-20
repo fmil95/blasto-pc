@@ -86,7 +86,8 @@ The build puts everything in `build\bin\Release`:
 
 ## Running
 
-1. Tell the game where your disc image is. Create `blasto.ini` next to
+1. Tell the game where your disc image is. The launcher asks for it the
+   first time you press **Play**, or you can create `blasto.ini` next to
    `blasto.exe` with a line such as:
 
    ```ini
@@ -98,7 +99,9 @@ The build puts everything in `build\bin\Release`:
 
 2. Start **`launcher.exe`**, choose your video settings and press **Play**.
    The launcher writes the settings to `blasto.ini` and keeps every other
-   line of the file. You can also start `blasto.exe` directly.
+   line of the file. If it can't find the disc image, it says so and lets
+   you browse for it, then remembers your choice in `blasto.ini`. You can
+   also start `blasto.exe` directly.
 
 Saves go to `memcards\card1.mcd` next to the game. It's a standard memory
 card image, which PS1 emulators can also read.
