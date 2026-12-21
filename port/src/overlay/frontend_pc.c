@@ -25,6 +25,13 @@ void *func_8005EAD0(void *dst, s32 c, u32 size)
 
 void overlay_main(void);
 
+/* skip_intros=1 in blasto.ini (the launcher's "Skip to Menu"): the front end
+ * starts at the title menu, with no logos or intro movie (main.c). */
+int pc_skip_intros(void)
+{
+    return psx_setting("skip_intros", 0) == 1;
+}
+
 /* The first fade (func_8003C2D8) adds primitives before the ordering-table
  * pointer is set: on the PS1 the links go to address 0, a harmless word of
  * kernel RAM. Here they go to this word instead. */

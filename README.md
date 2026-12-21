@@ -97,7 +97,8 @@ The build puts everything in `build\bin\Release`:
    You can also pass the path on the command line:
    `blasto.exe "C:\Games\Blasto\Blasto (USA).bin"`.
 
-2. Start **`launcher.exe`**, choose your video settings and press **Play**.
+2. Start **`launcher.exe`**, choose your video settings, and whether to skip
+   the intros, then press **Play**.
    The launcher writes the settings to `blasto.ini` and keeps every other
    line of the file. If it can't find the disc image, it says so and lets
    you browse for it, then remembers your choice in `blasto.ini`. You can
@@ -118,6 +119,7 @@ card image, which PS1 emulators can also read.
 | `pillarbox` | `1` keeps the 4:3 picture; `0` stretches it to the window | `1` |
 | `dither` | `1` keeps the PS1's dithering; `0` gives full colour without banding | `1` |
 | `vsync` | `1` waits for the monitor's refresh, and runs the game's clock from it when the monitor is at 60 or 120 Hz | `1` |
+| `skip_intros` | `0` plays the logos and intro movie; `1` starts at the title menu (Start or Options); `2` starts the game at Episode 1 | `0` |
 | `mouse_invert` | `1` inverts vertical mouse aiming | `0` |
 | `mouse_sensitivity` | Mouse aiming speed, for example `1.5` | `1` |
 | `trace` | `1` writes a performance line every second to `blasto.log` | `0` |

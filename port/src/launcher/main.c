@@ -32,6 +32,7 @@ enum
     ID_PILLARBOX,
     ID_DITHER,
     ID_VSYNC,
+    ID_SKIP,
     ID_PLAY,
     ID_QUIT
 };
@@ -40,6 +41,7 @@ static const char *const display_keys[] = {"fullscreen", "windowed", "borderless
 static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderless"};
 static const char *const renderer_keys[] = {"software", "hardware"};
 static const char *const renderer_names[] = {"Software", "Hardware (Direct3D 11)"};
+static const char *const skip_names[] = {"Don't Skip", "Skip to Menu", "Skip to Game"};
 static const char *const scale_keys[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8"};
 static const char *const scale_names[] = {"Auto (from the resolution)", "Native (1x)", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
 
@@ -55,6 +57,7 @@ static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
 static HWND display_box, resolution_box, renderer_box, scale_box;
 static HWND pillarbox_check, dither_check, vsync_check;
+static HWND skip_box;
 static HFONT ui_font;
 static int dpi = 96;
 
@@ -166,7 +169,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
                 strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
-                strncmp(line, "vsync=", 6) == 0)
+                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0)
             {
                 continue;
             }
@@ -196,6 +199,10 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     }
     fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\npillarbox=%d\ndither=%d\nvsync=%d\n", display,
             resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
+    {
+        int skip = (int)SendMessageA(skip_box, CB_GETCURSEL, 0, 0);
+        fprintf(f, "skip_intros=%d\n", skip < 0 ? 0 : skip);
+    }
     fclose(f);
     return 1;
 }
@@ -293,6 +300,14 @@ static void fill_controls(void)
     SendMessageA(dither_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
     ini_get("vsync", value, sizeof(value));
     SendMessageA(vsync_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
+
+    for (i = 0; i < 3; i++)
+    {
+        SendMessageA(skip_box, CB_ADDSTRING, 0, (LPARAM)skip_names[i]);
+    }
+    ini_get("skip_intros", value, sizeof(value));
+    i = atoi(value);
+    SendMessageA(skip_box, CB_SETCURSEL, i >= 0 && i < 3 ? i : 0, 0); /* default: don't skip */
     update_enabled();
 }
 
@@ -495,8 +510,13 @@ static void create_controls(HWND hwnd)
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 136, y + 2, 100, 20, ID_DITHER);
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 248, y + 2, 100, 20, ID_VSYNC);
 
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 228, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 228, 90, 28, ID_QUIT);
+
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 224, 352, 64, 0);
+    add(hwnd, "STATIC", "Skip intros", SS_LEFT, lx, 254, 90, 20, 0);
+    skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 250, cw, 200, ID_SKIP);
+
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 302, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 302, 90, 28, ID_QUIT);
     fill_controls();
 }
 
@@ -579,7 +599,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(270));
+    SetRect(&rc, 0, 0, scale(376), scale(344));
     AdjustWindowRect(&rc, style, FALSE);
     hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);

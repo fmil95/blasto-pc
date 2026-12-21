@@ -106,7 +106,8 @@ static void trim(char *s)
 /* Disc image: first command-line argument, else "disc=" in blasto.ini. */
 static int dump_frames; /* dump=N: save the screen every N vertical blanks */
 /* boot=BLASTO (or BLASTO_BOOT=BLASTO): start in that executable instead of
- * FRONTEND, as if the front end's new game had chosen it. */
+ * FRONTEND, as if the front end's new game had chosen it. skip_intros=2 (the
+ * launcher's "Skip to Game") is the same as boot=BLASTO. */
 static char boot_exe[16] = "FRONTEND";
 
 /* Video settings (written by launcher.exe):
@@ -226,6 +227,10 @@ static void load_config(int argc, char **argv)
             if (strncmp(line, "mouse_sensitivity=", 18) == 0 && atof(line + 18) > 0)
             {
                 mouse_speed = atof(line + 18);
+            }
+            if (strncmp(line, "skip_intros=", 12) == 0 && atoi(line + 12) == 2)
+            {
+                strcpy(boot_exe, "BLASTO");
             }
             if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
             {
