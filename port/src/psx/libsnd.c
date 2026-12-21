@@ -420,8 +420,8 @@ short SsUtChangePitch(short voice, short vabId, short prog, short old_note, shor
         return -1;
     }
     tone = &vabs[vabId].tones[prog & 0x7F][voice_use[voice].tone];
-    voice_use[voice].note = new_note;
-    voice_use[voice].fine = new_fine;
+    /* The voice keeps the note it was keyed on with: SsVoKeyOff is asked for
+     * that one (and the game passes it as old_note on every change). */
     spu_voice_set_pitch(voice, tone_pitch(tone, new_note, new_fine, 0));
     return 0;
 }
