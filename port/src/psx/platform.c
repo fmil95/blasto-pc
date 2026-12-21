@@ -109,6 +109,8 @@ static int dump_frames; /* dump=N: save the screen every N vertical blanks */
  * FRONTEND, as if the front end's new game had chosen it. skip_intros=2 (the
  * launcher's "Skip to Game") is the same as boot=BLASTO. */
 static char boot_exe[16] = "FRONTEND";
+/* episode=N: start in that episode (implies boot=BLASTO) */
+static int start_episode = -1;
 
 /* Video settings (written by launcher.exe):
  *   display=windowed | fullscreen | borderless
@@ -232,6 +234,11 @@ static void load_config(int argc, char **argv)
             {
                 strcpy(boot_exe, "BLASTO");
             }
+            if (strncmp(line, "episode=", 8) == 0 && atoi(line + 8) >= 0 && line[8] >= '0' && line[8] <= '9')
+            {
+                start_episode = atoi(line + 8);
+                strcpy(boot_exe, "BLASTO");
+            }
             if (strncmp(line, "boot=", 5) == 0 && line[5] != 0)
             {
                 strncpy(boot_exe, line + 5, sizeof(boot_exe) - 1);
@@ -304,6 +311,14 @@ static int set_fullscreen_mode(void)
     }
     display_changed = ChangeDisplaySettingsExA(NULL, &dm, NULL, CDS_FULLSCREEN, NULL) == DISP_CHANGE_SUCCESSFUL;
     return display_changed;
+}
+
+PSXAPI int psx_take_start_episode(void)
+{
+    int episode = start_episode;
+
+    start_episode = -1;
+    return episode;
 }
 
 PSXAPI int psx_setting(const char *key, int fallback)

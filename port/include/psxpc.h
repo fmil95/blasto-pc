@@ -40,4 +40,9 @@ PSXAPI void psx_mouse_aim(int *yaw, int *pitch);
 /* The number after `key=` in blasto.ini, or `fallback`. */
 PSXAPI int psx_setting(const char *key, int fallback);
 
+/* episode=N in blasto.ini (the game's own episode number, 0 to 24): the first
+ * call returns it, later ones -1, so quitting to the menu and starting a new
+ * game starts at the beginning. -1 too if there is none. */
+PSXAPI int psx_take_start_episode(void);
+
 #endif /* PSXPC_H */

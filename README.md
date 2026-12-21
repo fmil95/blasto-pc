@@ -97,8 +97,8 @@ The build puts everything in `build\bin\Release`:
    You can also pass the path on the command line:
    `blasto.exe "C:\Games\Blasto\Blasto (USA).bin"`.
 
-2. Start **`launcher.exe`**, choose your video settings, and whether to skip
-   the intros, then press **Play**.
+2. Start **`launcher.exe`**, choose your video settings, whether to skip
+   the intros, and optionally an episode to start in, then press **Play**.
    The launcher writes the settings to `blasto.ini` and keeps every other
    line of the file. If it can't find the disc image, it says so and lets
    you browse for it, then remembers your choice in `blasto.ini`. You can
@@ -120,6 +120,7 @@ card image, which PS1 emulators can also read.
 | `dither` | `1` keeps the PS1's dithering; `0` gives full colour without banding | `1` |
 | `vsync` | `1` waits for the monitor's refresh, and runs the game's clock from it when the monitor is at 60 or 120 Hz | `1` |
 | `skip_intros` | `0` plays the logos and intro movie; `1` starts at the title menu (Start or Options); `2` starts the game at Episode 1 | `0` |
+| `episode` | Starts the game in that episode, using the game's own number: `0`, `1` and `2` (Uranian Spaceport), `7` (Uranian Dunes), `8` (Uranian Caves), `9` (Depths of Uranus), `12` (Alienville), `15` (The Spire Maze), `17` (Bosc's Fortress), `23` (Alien Ruins), `14` (The Sewers), `24` (Alien Ruins), `21` (Bosc's Throne Room). Only the first game started takes it; `-1` starts normally | `-1` |
 | `mouse_invert` | `1` inverts vertical mouse aiming | `0` |
 | `mouse_sensitivity` | Mouse aiming speed, for example `1.5` | `1` |
 | `trace` | `1` writes a performance line every second to `blasto.log` | `0` |

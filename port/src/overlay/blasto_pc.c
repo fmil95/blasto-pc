@@ -77,6 +77,13 @@ static void log_block(const char *name, const u8 *p, u32 *prev, u32 frame, int *
     }
 }
 
+/* The episode blasto.ini's episode= chose, for the game's first start only
+ * (main.c); -1 for a normal start. */
+s32 pc_start_episode(void)
+{
+    return psx_take_start_episode();
+}
+
 void pc_player_log(void)
 {
     static int enabled = -1;

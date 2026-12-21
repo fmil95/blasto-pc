@@ -33,6 +33,7 @@ enum
     ID_DITHER,
     ID_VSYNC,
     ID_SKIP,
+    ID_EPISODE,
     ID_PLAY,
     ID_QUIT
 };
@@ -42,6 +43,29 @@ static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderles
 static const char *const renderer_keys[] = {"software", "hardware"};
 static const char *const renderer_names[] = {"Software", "Hardware (Direct3D 11)"};
 static const char *const skip_names[] = {"Don't Skip", "Skip to Menu", "Skip to Game"};
+/* The episodes a game can start in (the Game Ports' list, in the order they
+ * are played), with the game's own number for each and its title card. */
+static const struct
+{
+    int id;
+    const char *name;
+} episodes[] = {
+    {-1, "From the beginning"},
+    {0, "1. Uranian Spaceport - Toast Aliens and Rescue Babes!"},
+    {1, "2. Uranian Spaceport - Where do I find a teleporter off this rock?"},
+    {2, "3. Uranian Spaceport - In search of the Escape Pod!"},
+    {7, "4. Uranian Dunes - Duel with Sheik Raghhkk de Cassbah!"},
+    {8, "5. Uranian Caves - The evil necromancer ant BOB"},
+    {9, "6. Depths of Uranus - Throw the switch for the final step!"},
+    {12, "7. Alienville! - How do I get past the snarf?"},
+    {15, "8. The Spire Maze - The final climb to Bosc's fortress!"},
+    {17, "9. Bosc's Fortress - The dark citadel of despair"},
+    {23, "10. Alien Ruins - The lost temple of Nnnumgumffigumff"},
+    {14, "11. The Sewers - Unlock the secret passage to Oruanga Oruangai!"},
+    {24, "12. Alien Ruins - An old friend guards the final switch"},
+    {21, "13. Bosc's Throne Room - Where little tyrants wear huge robotic bodies!"},
+};
+#define EPISODES ((int)(sizeof(episodes) / sizeof(episodes[0])))
 static const char *const scale_keys[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8"};
 static const char *const scale_names[] = {"Auto (from the resolution)", "Native (1x)", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
 
@@ -57,7 +81,7 @@ static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
 static HWND display_box, resolution_box, renderer_box, scale_box;
 static HWND pillarbox_check, dither_check, vsync_check;
-static HWND skip_box;
+static HWND skip_box, episode_box;
 static HFONT ui_font;
 static int dpi = 96;
 
@@ -169,7 +193,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
                 strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
-                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0)
+                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0)
             {
                 continue;
             }
@@ -201,7 +225,9 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
     {
         int skip = (int)SendMessageA(skip_box, CB_GETCURSEL, 0, 0);
+        int e = (int)SendMessageA(episode_box, CB_GETCURSEL, 0, 0);
         fprintf(f, "skip_intros=%d\n", skip < 0 ? 0 : skip);
+        fprintf(f, "episode=%d\n", e > 0 && e < EPISODES ? episodes[e].id : -1);
     }
     fclose(f);
     return 1;
@@ -229,6 +255,8 @@ static void update_enabled(void)
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* the software renderer paints through GDI, which cannot wait for the refresh */
     EnableWindow(vsync_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
+    /* starting in an episode skips the front end, intros and all */
+    EnableWindow(skip_box, SendMessageA(episode_box, CB_GETCURSEL, 0, 0) <= 0);
 }
 
 static void fill_controls(void)
@@ -308,6 +336,22 @@ static void fill_controls(void)
     ini_get("skip_intros", value, sizeof(value));
     i = atoi(value);
     SendMessageA(skip_box, CB_SETCURSEL, i >= 0 && i < 3 ? i : 0, 0); /* default: don't skip */
+
+    for (i = 0; i < EPISODES; i++)
+    {
+        SendMessageA(episode_box, CB_ADDSTRING, 0, (LPARAM)episodes[i].name);
+    }
+    SendMessageA(episode_box, CB_SETDROPPEDWIDTH, scale(400), 0);
+    ini_get("episode", value, sizeof(value));
+    sel = 0; /* default: from the beginning */
+    for (i = 1; i < EPISODES; i++)
+    {
+        if (value[0] >= '0' && value[0] <= '9' && atoi(value) == episodes[i].id)
+        {
+            sel = i;
+        }
+    }
+    SendMessageA(episode_box, CB_SETCURSEL, sel, 0);
     update_enabled();
 }
 
@@ -511,12 +555,14 @@ static void create_controls(HWND hwnd)
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 248, y + 2, 100, 20, ID_VSYNC);
 
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 224, 352, 64, 0);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 224, 352, 98, 0);
     add(hwnd, "STATIC", "Skip intros", SS_LEFT, lx, 254, 90, 20, 0);
     skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 250, cw, 200, ID_SKIP);
+    add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 288, 90, 20, 0);
+    episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 284, cw, 400, ID_EPISODE);
 
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 302, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 302, 90, 28, ID_QUIT);
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 336, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 336, 90, 28, ID_QUIT);
     fill_controls();
 }
 
@@ -532,6 +578,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 case ID_DISPLAY:
                 case ID_RENDERER:
+                case ID_EPISODE:
                     if (HIWORD(wp) == CBN_SELCHANGE)
                     {
                         update_enabled();
@@ -599,7 +646,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(344));
+    SetRect(&rc, 0, 0, scale(376), scale(378));
     AdjustWindowRect(&rc, style, FALSE);
     hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);
