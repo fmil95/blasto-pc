@@ -586,6 +586,7 @@ typedef struct
     double cresc_step, cresc_left, cresc_vol;
     SsMarkCallbackProc mark;
     unsigned starts;      /* counts SsSepPlay calls */
+    int draining;         /* stopped: reading on to the end of the tick, markers only */
 } Track;
 
 typedef struct
@@ -710,7 +711,7 @@ static int track_event(short n, short s, Track *t, int owner, int vab)
             b = *t->pos++;
             if ((status & 0xF0) == 0x90 && b != 0)
             {
-                if (!(t->muted & (1L << c)))
+                if (!(t->muted & (1L << c)) && !t->draining)
                 {
                     key_on(owner, c, vab, t->program[c], a, 0, b * t->volume[c] / 127, t->pan[c], 0, t->vol_l,
                            t->vol_r);
@@ -854,9 +855,35 @@ static void track_advance(short n, short s, double seconds)
             }
             continue;
         }
+        if (!t->playing && !t->paused && t->starts == starts)
+        {
+            /* The mark callback stopped it. libsnd reads on to the end of the
+               tick, so the markers there still reach the game: the music's
+               "if calm, also start the ambience; start the main loop" puts
+               the stop first. */
+            int left = 1000;
+
+            t->draining = 1;
+            while (left-- > 0 && t->starts == starts)
+            {
+                const uint8_t *q = t->pos;
+
+                if (vlq(&q) != 0)
+                {
+                    break;
+                }
+                t->pos = q;
+                if (!track_event(n, s, t, owner, acc->vab))
+                {
+                    break;
+                }
+            }
+            t->draining = 0;
+            break;
+        }
         if (!t->playing || t->paused || t->ended || t->starts != starts)
         {
-            break; /* the mark callback stopped or restarted it */
+            break; /* the mark callback paused or restarted it */
         }
         t->wait += vlq(&t->pos);
     }
