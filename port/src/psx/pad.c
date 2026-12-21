@@ -48,7 +48,7 @@ static const struct
     {'S', PAD_DOWN},          {VK_DOWN, PAD_DOWN},
     {'A', PAD_LEFT},          {VK_LEFT, PAD_LEFT},
     {'D', PAD_RIGHT},         {VK_RIGHT, PAD_RIGHT},
-    {VK_RETURN, PAD_START},   {VK_BACK, PAD_SELECT},
+    {VK_RETURN, PAD_START},   {'M', PAD_SELECT},  /* map */
     {VK_ESCAPE, PAD_TRIANGLE}, {'E', PAD_TRIANGLE}, /* use: red switches; back in menus */
     {VK_SPACE, PAD_CROSS},    /* jump */
     {VK_LCONTROL, PAD_R1},    /* walk */

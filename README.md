@@ -146,7 +146,7 @@ Include it when you report an issue.
 | Walk | Left Ctrl | RB |
 | Strafe left / right | Left Shift / Right Shift | LT / RT |
 | Start / pause | Enter | Start |
-| Select | Backspace | Back |
+| Map (Select) | M | Back |
 
 ## How it's put together
 
