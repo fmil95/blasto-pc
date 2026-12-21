@@ -20,6 +20,12 @@
  * the PS1 tests its pixel's corner: coverage and texture coordinates follow
  * the software renderer's rules at 1x and scale with it above that.
  *
+ * Antialiasing (antialias=) makes VRAM a multisampled target, resolved into
+ * the copy, which then also serves presents and readbacks. Texture filtering
+ * (filter=) blends the four texels around a sample in the shader, after the
+ * CLUT lookup, staying inside the primitive's own texels. Both take samples
+ * where they really are, without the half-sample shift.
+ *
  * Uploads go through a native R16_UINT texture, readbacks (StoreImage, frame
  * dumps) through a native R16_UINT target. Every entry point takes `lock`:
  * the game thread draws while the window thread presents.
@@ -41,7 +47,7 @@
 static const char shader_src[] =
     "cbuffer C : register(b0)\n"
     "{\n"
-    "    int4 g_misc;  /* scale, rgb24, full colour (dither=0) */\n"
+    "    int4 g_misc;  /* scale, rgb24, full colour (dither=0), OPT_ bits */\n"
     "    int4 g_rect;  /* pass parameter */\n"
     "    float4 g_vp;  /* present: viewport x, y, w, h */\n"
     "    float4 g_col; /* fill colour */\n"
@@ -79,29 +85,32 @@ static const char shader_src[] =
     "    uint tex : TEXCOORD1;\n"
     "    uint clut : TEXCOORD2;\n"
     "    uint twin : TEXCOORD3;\n"
+    "    uint4 lim : TEXCOORD4; /* first and last texel: u, v, u, v */\n"
     "};\n"
     "struct VO\n"
     "{\n"
     "    float4 pos : SV_Position;\n"
-    "    noperspective float3 col : COLOR;\n"
-    "    noperspective float2 uv : TEXCOORD0;\n"
+    "    noperspective centroid float3 col : COLOR;\n"
+    "    noperspective centroid float2 uv : TEXCOORD0;\n"
     "    nointerpolation uint tex : TEXCOORD1;\n"
     "    nointerpolation uint clut : TEXCOORD2;\n"
     "    nointerpolation uint twin : TEXCOORD3;\n"
+    "    nointerpolation uint4 lim : TEXCOORD4;\n"
     "};\n"
     "\n"
     "VO vs_prim(VI i)\n"
     "{\n"
     "    VO o;\n"
     "    /* half a sample right and down: sample centres land on the PS1's\n"
-    "     * pixel corners */\n"
-    "    float2 p = i.pos + 0.5 / float(g_misc.x);\n"
+    "     * pixel corners (not with filtering or antialiasing) */\n"
+    "    float2 p = i.pos + ((g_misc.w & 3) != 0 ? 0.0 : 0.5 / float(g_misc.x));\n"
     "    o.pos = float4(p.x / 512.0 - 1.0, 1.0 - p.y / 256.0, 0.0, 1.0);\n"
     "    o.col = i.col;\n"
     "    o.uv = i.uv;\n"
     "    o.tex = i.tex;\n"
     "    o.clut = i.clut;\n"
     "    o.twin = i.twin;\n"
+    "    o.lim = i.lim;\n"
     "    return o;\n"
     "}\n"
     "\n"
@@ -119,6 +128,33 @@ static const char shader_src[] =
     "    float4 c1 : SV_Target1; /* the destination's blend factor */\n"
     "};\n"
     "\n"
+        "/* The texel at u, v of the primitive's page, through its window and CLUT. */\n"
+    "uint texel(VO i, int u, int v)\n"
+    "{\n"
+    "    int mx = int(i.twin & 255u), my = int((i.twin >> 8) & 255u);\n"
+    "    int ox = int((i.twin >> 16) & 255u), oy = int(i.twin >> 24);\n"
+    "    int2 tp = int2(i.tex & 1023u, (i.tex >> 10) & 511u);\n"
+    "    int2 cl = int2(i.clut & 1023u, (i.clut >> 10) & 511u);\n"
+    "    uint mode = (i.tex >> 19) & 3u;\n"
+    "    u = ((u & 255) & ~mx) | (ox & mx);\n"
+    "    v = ((v & 255) & ~my) | (oy & my);\n"
+    "    if (mode == 0u)\n"
+    "    {\n"
+    "        uint w = load16(tp + int2(u >> 2, v));\n"
+    "        return load16(cl + int2((w >> ((u & 3) * 4)) & 15u, 0));\n"
+    "    }\n"
+    "    if (mode == 1u)\n"
+    "    {\n"
+    "        uint w = load16(tp + int2(u >> 1, v));\n"
+    "        return load16(cl + int2((w >> ((u & 1) * 8)) & 255u, 0));\n"
+    "    }\n"
+    "    return load16(tp + int2(u, v));\n"
+    "}\n"
+    "float3 rgb5(uint t)\n"
+    "{\n"
+    "    return float3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u));\n"
+    "}\n"
+    "\n"
     "PO ps_prim(VO i)\n"
     "{\n"
     "    uint fl = i.tex >> 21;\n"
@@ -130,36 +166,53 @@ static const char shader_src[] =
     "    float3 f;\n"
     "    if ((fl & 1u) != 0u)\n"
     "    {\n"
-    "        int u = int(floor(i.uv.x + 0.001)) & 255;\n"
-    "        int v = int(floor(i.uv.y + 0.001)) & 255;\n"
-    "        int mx = int(i.twin & 255u), my = int((i.twin >> 8) & 255u);\n"
-    "        int ox = int((i.twin >> 16) & 255u), oy = int(i.twin >> 24);\n"
-    "        int2 tp = int2(i.tex & 1023u, (i.tex >> 10) & 511u);\n"
-    "        int2 cl = int2(i.clut & 1023u, (i.clut >> 10) & 511u);\n"
-    "        uint mode = (i.tex >> 19) & 3u;\n"
-    "        uint t;\n"
-    "        u = (u & ~mx) | (ox & mx);\n"
-    "        v = (v & ~my) | (oy & my);\n"
-    "        if (mode == 0u)\n"
+    "        int2 n = int2(floor(i.uv + 0.001));\n"
+    "        uint t = texel(i, n.x, n.y);\n"
+    "        if ((g_misc.w & 1) != 0)\n"
     "        {\n"
-    "            uint w = load16(tp + int2(u >> 2, v));\n"
-    "            t = load16(cl + int2((w >> ((u & 3) * 4)) & 15u, 0));\n"
-    "        }\n"
-    "        else if (mode == 1u)\n"
-    "        {\n"
-    "            uint w = load16(tp + int2(u >> 1, v));\n"
-    "            t = load16(cl + int2((w >> ((u & 1) * 8)) & 255u, 0));\n"
+    "            /* the colours of the four texels around, without the clear ones;\n"
+    "             * a sample mostly clear is clear. The nearest one seen gives the\n"
+    "             * semi-transparency bit. */\n"
+    "            int2 lo = min(int2(i.lim.xy), n), hi = max(int2(i.lim.zw), n);\n"
+    "            float2 c = i.uv - 0.5;\n"
+    "            int2 b = int2(floor(c));\n"
+    "            float2 fr = c - float2(b);\n"
+    "            float3 sum = float3(0.0, 0.0, 0.0);\n"
+    "            float seen = 0.0, best = 0.0;\n"
+    "            t = 0u;\n"
+    "            [unroll] for (int k = 0; k < 4; k++)\n"
+    "            {\n"
+    "                int2 o = int2(k & 1, k >> 1);\n"
+    "                int2 s = clamp(b + o, lo, hi);\n"
+    "                float2 w2 = float2(o.x != 0 ? fr.x : 1.0 - fr.x, o.y != 0 ? fr.y : 1.0 - fr.y);\n"
+    "                float w = w2.x * w2.y;\n"
+    "                uint e = texel(i, s.x, s.y);\n"
+    "                if (e != 0u)\n"
+    "                {\n"
+    "                    sum += rgb5(e) * w;\n"
+    "                    seen += w;\n"
+    "                    if (w > best)\n"
+    "                    {\n"
+    "                        best = w;\n"
+    "                        t = e;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            if (seen < 0.5)\n"
+    "            {\n"
+    "                discard;\n"
+    "            }\n"
+    "            f = sum / max(seen, 0.001) * 8.0;\n"
     "        }\n"
     "        else\n"
     "        {\n"
-    "            t = load16(tp + int2(u, v));\n"
+    "            f = rgb5(t) * 8.0;\n"
     "        }\n"
     "        if (t == 0u)\n"
     "        {\n"
     "            discard;\n"
     "        }\n"
     "        semi = semi && (t & 0x8000u) != 0u;\n"
-    "        f = float3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u)) * 8.0;\n"
     "        if ((fl & 2u) == 0u)\n"
     "        {\n"
     "            f = f * col / 128.0;\n"
@@ -237,29 +290,42 @@ static const char shader_src[] =
     "    return enc(g_vram.Load(int3(int2(p.xy) * g_misc.x, 0)));\n"
     "}\n"
     "\n"
-    "float4 ps_present(float4 p : SV_Position) : SV_Target\n"
+    "/* Pixel s of the picture: of the display area, or of its scaled copy. */\n"
+    "float3 shown(int2 s)\n"
     "{\n"
-    "    float2 t = saturate((p.xy - g_vp.xy) / g_vp.zw);\n"
     "    if (g_misc.y != 0)\n"
     "    {\n"
     "        /* 24-bit: three bytes a pixel, packed into the halfwords */\n"
-    "        int2 n = min(int2(t * float2(g_rect.zw)), g_rect.zw - 1);\n"
-    "        int row = g_rect.y + n.y;\n"
+    "        int2 n = clamp(s, int2(0, 0), g_rect.zw - 1);\n"
     "        int o = g_rect.x * 2 + n.x * 3;\n"
-    "        float3 c;\n"
+    "        float3 r;\n"
     "        [unroll] for (int k = 0; k < 3; k++)\n"
     "        {\n"
     "            int b = (o + k) & 2047;\n"
-    "            uint w = load16(int2(b >> 1, row));\n"
-    "            c[k] = float((w >> ((b & 1) * 8)) & 255u) / 255.0;\n"
+    "            uint w = load16(int2(b >> 1, g_rect.y + n.y));\n"
+    "            r[k] = float((w >> ((b & 1) * 8)) & 255u) / 255.0;\n"
     "        }\n"
-    "        return float4(c, 1.0);\n"
+    "        return r;\n"
     "    }\n"
-    "    int2 size = int2(1024, 512) * g_misc.x;\n"
-    "    int2 s = int2((float2(g_rect.xy) + t * float2(g_rect.zw)) * float(g_misc.x));\n"
-    "    s = min(s, (g_rect.xy + g_rect.zw) * g_misc.x - 1) % size;\n"
-    "    float3 c = g_vram.Load(int3(s, 0)).rgb;\n"
-    "    return float4(g_misc.z != 0 ? saturate(c) : steps(c) / 31.0, 1.0);\n"
+    "    s = clamp(s, int2(0, 0), g_rect.zw * g_misc.x - 1) + g_rect.xy * g_misc.x;\n"
+    "    float3 c = g_vram.Load(int3(s % (int2(1024, 512) * g_misc.x), 0)).rgb;\n"
+    "    /* antialiased edges keep their in-between colours */\n"
+    "    return g_misc.z != 0 || (g_misc.w & 2) != 0 ? saturate(c) : steps(c) / 31.0;\n"
+    "}\n"
+    "\n"
+    "float4 ps_present(float4 p : SV_Position) : SV_Target\n"
+    "{\n"
+    "    float2 t = saturate((p.xy - g_vp.xy) / g_vp.zw);\n"
+    "    t *= float2(g_rect.zw) * (g_misc.y != 0 ? 1.0 : float(g_misc.x));\n"
+    "    if ((g_misc.w & 4) == 0)\n"
+    "    {\n"
+    "        return float4(shown(int2(t)), 1.0);\n"
+    "    }\n"
+    "    t -= 0.5;\n"
+    "    int2 b = int2(floor(t));\n"
+    "    float2 f = t - float2(b);\n"
+    "    return float4(lerp(lerp(shown(b), shown(b + int2(1, 0)), f.x),\n"
+    "                       lerp(shown(b + int2(0, 1)), shown(b + int2(1, 1)), f.x), f.y), 1.0);\n"
     "}\n";
 
 /* ---- state ------------------------------------------------------------------------- */
@@ -272,6 +338,7 @@ typedef struct
     uint32_t tex;  /* tpage x | tpage y << 10 | mode << 19 | flags << 21 */
     uint32_t clut; /* x | y << 10 */
     uint32_t twin; /* mask x | mask y << 8 | offset x << 16 | offset y << 24 */
+    uint16_t lim[4]; /* first and last texel used: u, v, u, v */
 } Vtx;
 
 /* flags in Vtx.tex, the shader's `fl` */
@@ -281,6 +348,11 @@ typedef struct
 #define FL_DITHER 32
 #define FL_SET_MASK 64
 /* << 3: blending mode; << 7: pass (0 every pixel, 1 opaque texels, 2 semi) */
+
+/* Consts.misc[3], the shader's g_misc.w */
+#define OPT_FILTER 1   /* filter=bilinear */
+#define OPT_MSAA 2     /* antialias=2, 4 or 8 */
+#define OPT_BILINEAR 4 /* scaling=bilinear */
 
 enum
 {
@@ -308,6 +380,7 @@ typedef struct
 
 static CRITICAL_SECTION lock;
 static int scale, vram_w, vram_h;
+static int samples = 1; /* a VRAM pixel's, when antialiasing */
 static ID3D11Device *dev;
 static ID3D11DeviceContext *ctx;
 static ID3D11Texture2D *vram_tex, *read_tex, *upload_tex, *enc_tex, *staging_tex;
@@ -364,7 +437,8 @@ static int make_ps(const char *entry, ID3D11PixelShader **out)
     return SUCCEEDED(hr);
 }
 
-static int make_texture(int w, int h, DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpu, ID3D11Texture2D **out)
+static int make_texture(int w, int h, int count, DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpu,
+                        ID3D11Texture2D **out)
 {
     D3D11_TEXTURE2D_DESC d;
 
@@ -374,7 +448,7 @@ static int make_texture(int w, int h, DXGI_FORMAT fmt, UINT bind, D3D11_USAGE us
     d.MipLevels = 1;
     d.ArraySize = 1;
     d.Format = fmt;
-    d.SampleDesc.Count = 1;
+    d.SampleDesc.Count = count;
     d.Usage = usage;
     d.BindFlags = bind;
     d.CPUAccessFlags = cpu;
@@ -397,6 +471,20 @@ static int make_blend(D3D11_BLEND src, D3D11_BLEND dst, D3D11_BLEND_OP op, ID3D1
     return SUCCEEDED(ID3D11Device_CreateBlendState(dev, &d, out));
 }
 
+/* read_tex = vram_tex, its samples averaged */
+static void copy_vram(void)
+{
+    if (samples > 1)
+    {
+        ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)read_tex, 0, (ID3D11Resource *)vram_tex, 0,
+                                               DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    else
+    {
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read_tex, (ID3D11Resource *)vram_tex);
+    }
+}
+
 static int create_objects(void)
 {
     static const D3D11_INPUT_ELEMENT_DESC elems[] = {
@@ -406,6 +494,7 @@ static int create_objects(void)
         {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 4, DXGI_FORMAT_R16G16B16A16_UINT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     static const float zero[4] = {0, 0, 0, 0};
     D3D11_BUFFER_DESC bd;
@@ -413,20 +502,36 @@ static int create_objects(void)
     ID3DBlob *code;
     HRESULT hr;
 
-    if (!make_texture(vram_w, vram_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                      D3D11_USAGE_DEFAULT, 0, &vram_tex) ||
-        !make_texture(vram_w, vram_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0,
+    /* as many samples as asked for, or as the card has (and has memory for) */
+    for (samples = psx_opt_antialias; samples > 1; samples /= 2)
+    {
+        UINT quality = 0;
+
+        if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(dev, DXGI_FORMAT_R8G8B8A8_UNORM, samples, &quality)) &&
+            quality > 0 &&
+            make_texture(vram_w, vram_h, samples, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT,
+                         0, &vram_tex))
+        {
+            break;
+        }
+        psx_log("d3d11: no %dx antialiasing at %dx%d\n", samples, vram_w, vram_h);
+    }
+    if ((samples <= 1 &&
+         !make_texture(vram_w, vram_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                       D3D11_USAGE_DEFAULT, 0, &vram_tex)) ||
+        !make_texture(vram_w, vram_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0,
                       &read_tex) ||
-        !make_texture(1024, 512, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &upload_tex) ||
-        !make_texture(1024, 512, DXGI_FORMAT_R16_UINT, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &enc_tex) ||
-        !make_texture(1024, 512, DXGI_FORMAT_R16_UINT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &staging_tex))
+        !make_texture(1024, 512, 1, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &upload_tex) ||
+        !make_texture(1024, 512, 1, DXGI_FORMAT_R16_UINT, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &enc_tex) ||
+        !make_texture(1024, 512, 1, DXGI_FORMAT_R16_UINT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &staging_tex))
     {
         psx_log("d3d11: cannot create the VRAM textures (%dx%d)\n", vram_w, vram_h);
         return 0;
     }
     if (FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_rtv)) ||
         FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)enc_tex, NULL, &enc_rtv)) ||
-        FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_srv)) ||
+        (samples <= 1 &&
+         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_srv))) ||
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)read_tex, NULL, &read_srv)) ||
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)upload_tex, NULL, &upload_srv)))
     {
@@ -489,13 +594,14 @@ static int create_objects(void)
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
     rd.ScissorEnable = TRUE;
+    rd.MultisampleEnable = samples > 1;
     if (FAILED(ID3D11Device_CreateRasterizerState(dev, &rd, &raster)))
     {
         return 0;
     }
 
     ID3D11DeviceContext_ClearRenderTargetView(ctx, vram_rtv, zero);
-    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read_tex, (ID3D11Resource *)vram_tex);
+    copy_vram();
     return 1;
 }
 
@@ -525,8 +631,9 @@ int d3d_init(int s)
         psx_log("d3d11: setup failed\n");
         return 0;
     }
-    psx_log("renderer: Direct3D 11, feature level %x.%x, VRAM at %dx (%dx%d)\n", (level >> 12) & 0xF, (level >> 8) & 0xF,
-            scale, vram_w, vram_h);
+    psx_log("renderer: Direct3D 11, feature level %x.%x, VRAM at %dx (%dx%d), %dx antialiasing, %s textures, %s scaling\n",
+            (level >> 12) & 0xF, (level >> 8) & 0xF, scale, vram_w, vram_h, samples > 1 ? samples : 0,
+            psx_opt_filter ? "bilinear" : "nearest", psx_opt_bilinear ? "bilinear" : "nearest");
     return 1;
 }
 
@@ -544,6 +651,8 @@ static void set_consts(const Consts *c)
          * of the PS1's 5 bits a channel, which bands without the dither.
          * Texels and uploads are still exact n/31 and read back as 5 bits. */
         ((Consts *)m.pData)->misc[2] = !psx_opt_dither;
+        ((Consts *)m.pData)->misc[3] = (psx_opt_filter ? OPT_FILTER : 0) | (samples > 1 ? OPT_MSAA : 0) |
+                                       (psx_opt_bilinear ? OPT_BILINEAR : 0);
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
     }
 }
@@ -673,8 +782,23 @@ static int is_dirty(int x, int y, int w, int h)
 static void sync_read(void)
 {
     flush();
-    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read_tex, (ID3D11Resource *)vram_tex);
+    copy_vram();
     memset(dirty, 0, sizeof(dirty));
+}
+
+/* All of VRAM for a pass to read: itself, or its copy when it is multisampled. */
+static ID3D11ShaderResourceView *whole_vram(void)
+{
+    if (samples <= 1)
+    {
+        flush();
+        return vram_srv;
+    }
+    if (is_dirty(0, 0, 1024, 512))
+    {
+        sync_read();
+    }
+    return read_srv;
 }
 
 /* Before a textured primitive using texels u0..u1, v0..v1 of its page. */
@@ -779,6 +903,22 @@ static void put(Vtx *o, const uint32_t w[3], float x, float y, const GpuVertex *
     o->twin = w[2];
 }
 
+/* The texels a primitive may use, for filtering: from..to in both directions. A
+ * polygon's or rectangle's right and bottom edges are not drawn, so the last
+ * texel is the one before `to`. */
+static void set_limits(Vtx *o, int n, int u0, int v0, int u1, int v1)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+    {
+        o[i].lim[0] = (uint16_t)u0;
+        o[i].lim[1] = (uint16_t)v0;
+        o[i].lim[2] = (uint16_t)(u1 > u0 ? u1 - 1 : u0);
+        o[i].lim[3] = (uint16_t)(v1 > v0 ? v1 - 1 : v0);
+    }
+}
+
 /* Clips a bounding box to the draw area; returns 0 when nothing is left. */
 static int clip_box(const GpuState *st, int *x0, int *y0, int *x1, int *y1)
 {
@@ -819,6 +959,7 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
         put(&o[0], w, (float)a->x, (float)a->y, a, a->u, a->v);
         put(&o[1], w, (float)b->x, (float)b->y, st->gouraud ? b : a, b->u, b->v);
         put(&o[2], w, (float)c->x, (float)c->y, st->gouraud ? c : a, c->u, c->v);
+        set_limits(o, 3, MIN3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->u, b->u, c->u), MAX3(a->v, b->v, c->v));
     }
     LeaveCriticalSection(&lock);
 }
@@ -836,6 +977,7 @@ static void quad(const GpuState *st, int blend, int pass, float x0, float y0, fl
     put(&o[3], w, x1, y0, col, u1, v0);
     put(&o[4], w, x1, y1, col, u1, v1);
     put(&o[5], w, x0, y1, col, u0, v1);
+    set_limits(o, 6, (int)u0, (int)v0, (int)u1, (int)v1);
 }
 
 void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c)
@@ -1039,13 +1181,14 @@ static void readback(void)
 {
     D3D11_MAPPED_SUBRESOURCE m;
     D3D11_RECT sc = {0, 0, 1024, 512};
+    ID3D11ShaderResourceView *srv;
     Consts c;
     int y;
 
-    flush();
+    srv = whole_vram();
     memset(&c, 0, sizeof(c));
     set_consts(&c);
-    bind_target(enc_rtv, vram_srv, NULL, 1024, 512);
+    bind_target(enc_rtv, srv, NULL, 1024, 512);
     run_pass(ps_encode, &sc);
     ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging_tex, (ID3D11Resource *)enc_tex);
     if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging_tex, 0, D3D11_MAP_READ, 0, &m)))
@@ -1285,6 +1428,7 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
     {
         /* 4:3, centred */
         int vw = cw, vh = psx_opt_pillarbox ? cw * 3 / 4 : ch, vx, vy;
+        ID3D11ShaderResourceView *srv = whole_vram();
         D3D11_RECT sc;
         Consts c;
 
@@ -1306,7 +1450,7 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
         c.vp[2] = (float)vw;
         c.vp[3] = (float)vh;
         set_consts(&c);
-        bind_target(back_rtv, vram_srv, NULL, cw, ch);
+        bind_target(back_rtv, srv, NULL, cw, ch);
         sc.left = vx;
         sc.top = vy;
         sc.right = vx + vw;

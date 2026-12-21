@@ -7,6 +7,9 @@
  *   display=windowed | fullscreen | borderless
  *   resolution=WIDTHxHEIGHT@HZ
  *   renderer=software | hardware
+ *   scaling=nearest | bilinear: how the picture is scaled to the window
+ *   filter=off | bilinear: texture filtering (hardware renderer)
+ *   antialias=0 | 2 | 4 | 8: samples a pixel (hardware renderer)
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
  * Every other line of the file is kept as it is.
  */
@@ -27,11 +30,14 @@ enum
 {
     ID_DISPLAY = 100,
     ID_RESOLUTION,
+    ID_SCALING,
     ID_RENDERER,
     ID_SCALE,
     ID_PILLARBOX,
     ID_DITHER,
     ID_VSYNC,
+    ID_FILTER,
+    ID_ANTIALIAS,
     ID_SKIP,
     ID_EPISODE,
     ID_PLAY,
@@ -42,6 +48,12 @@ static const char *const display_keys[] = {"fullscreen", "windowed", "borderless
 static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderless"};
 static const char *const renderer_keys[] = {"software", "hardware"};
 static const char *const renderer_names[] = {"Software", "Hardware (Direct3D 11)"};
+static const char *const scaling_keys[] = {"nearest", "bilinear"};
+static const char *const scaling_names[] = {"Nearest", "Bilinear"};
+static const char *const filter_keys[] = {"off", "bilinear"};
+static const char *const filter_names[] = {"Off", "Bilinear"};
+static const char *const antialias_keys[] = {"0", "2", "4", "8"};
+static const char *const antialias_names[] = {"Off", "x2", "x4", "x8"};
 static const char *const skip_names[] = {"Don't Skip", "Skip to Menu", "Skip to Game"};
 /* The episodes a game can start in (the Game Ports' list, in the order they
  * are played), with the game's own number for each and its title card. */
@@ -81,6 +93,7 @@ static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
 static HWND display_box, resolution_box, renderer_box, scale_box;
 static HWND pillarbox_check, dither_check, vsync_check;
+static HWND scaling_box, filter_box, antialias_box;
 static HWND skip_box, episode_box;
 static HFONT ui_font;
 static int dpi = 96;
@@ -177,6 +190,14 @@ static int checked(HWND c)
     return SendMessageA(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
+/* The key of a dropdown's selection, the first when there is none. */
+static const char *picked(HWND box, const char *const *keys)
+{
+    int i = (int)SendMessageA(box, CB_GETCURSEL, 0, 0);
+
+    return keys[i < 0 ? 0 : i];
+}
+
 static int ini_save(const char *disc, const char *display, const char *resolution, const char *renderer,
                     const char *scale_key)
 {
@@ -193,7 +214,9 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
                 strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
-                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0)
+                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
+                strncmp(line, "scaling=", 8) == 0 || strncmp(line, "filter=", 7) == 0 ||
+                strncmp(line, "antialias=", 10) == 0)
             {
                 continue;
             }
@@ -223,6 +246,8 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     }
     fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\npillarbox=%d\ndither=%d\nvsync=%d\n", display,
             resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
+    fprintf(f, "scaling=%s\nfilter=%s\nantialias=%s\n", picked(scaling_box, scaling_keys), picked(filter_box, filter_keys),
+            picked(antialias_box, antialias_keys));
     {
         int skip = (int)SendMessageA(skip_box, CB_GETCURSEL, 0, 0);
         int e = (int)SendMessageA(episode_box, CB_GETCURSEL, 0, 0);
@@ -249,10 +274,26 @@ static int find_key(const char *const *keys, int n, const char *value, int fallb
     return fallback;
 }
 
+/* Fills a dropdown and selects the value blasto.ini has for `key`, else the first. */
+static void fill_box(HWND box, const char *const *names, const char *const *keys, int n, const char *key)
+{
+    char value[64];
+    int i;
+
+    for (i = 0; i < n; i++)
+    {
+        SendMessageA(box, CB_ADDSTRING, 0, (LPARAM)names[i]);
+    }
+    ini_get(key, value, sizeof(value));
+    SendMessageA(box, CB_SETCURSEL, find_key(keys, n, value, 0), 0);
+}
+
 static void update_enabled(void)
 {
     /* the software renderer draws at the PS1's own resolution */
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
+    EnableWindow(filter_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
+    EnableWindow(antialias_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* the software renderer paints through GDI, which cannot wait for the refresh */
     EnableWindow(vsync_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* starting in an episode skips the front end, intros and all */
@@ -320,6 +361,10 @@ static void fill_controls(void)
     }
     ini_get("scale", value, sizeof(value));
     SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 4), 0); /* default: 4x */
+
+    fill_box(scaling_box, scaling_names, scaling_keys, 2, "scaling");
+    fill_box(filter_box, filter_names, filter_keys, 2, "filter");
+    fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias");
 
     /* all three on unless blasto.ini says 0 */
     ini_get("pillarbox", value, sizeof(value));
@@ -537,12 +582,15 @@ static void create_controls(HWND hwnd)
     const int lx = 24, cx = 120, cw = 220, row = 34;
     int y = 40;
 
-    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 204, 0);
+    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 306, 0);
     add(hwnd, "STATIC", "Display", SS_LEFT, lx, y + 4, 90, 20, 0);
     display_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_DISPLAY);
     y += row;
     add(hwnd, "STATIC", "Resolution", SS_LEFT, lx, y + 4, 90, 20, 0);
     resolution_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 400, ID_RESOLUTION);
+    y += row;
+    add(hwnd, "STATIC", "Scaling", SS_LEFT, lx, y + 4, 90, 20, 0);
+    scaling_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_SCALING);
     y += row;
     add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
     renderer_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_RENDERER);
@@ -553,16 +601,21 @@ static void create_controls(HWND hwnd)
     pillarbox_check = add(hwnd, "BUTTON", "Pillarboxing", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 100, 20, ID_PILLARBOX);
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 136, y + 2, 100, 20, ID_DITHER);
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 248, y + 2, 100, 20, ID_VSYNC);
+    y += row;
+    add(hwnd, "STATIC", "Filtering", SS_LEFT, lx, y + 4, 90, 20, 0);
+    filter_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_FILTER);
+    y += row;
+    add(hwnd, "STATIC", "Antialiasing", SS_LEFT, lx, y + 4, 90, 20, 0);
+    antialias_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_ANTIALIAS);
 
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 326, 352, 98, 0);
+    add(hwnd, "STATIC", "Skip intros", SS_LEFT, lx, 356, 90, 20, 0);
+    skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 352, cw, 200, ID_SKIP);
+    add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 390, 90, 20, 0);
+    episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 386, cw, 400, ID_EPISODE);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 224, 352, 98, 0);
-    add(hwnd, "STATIC", "Skip intros", SS_LEFT, lx, 254, 90, 20, 0);
-    skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 250, cw, 200, ID_SKIP);
-    add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 288, 90, 20, 0);
-    episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 284, cw, 400, ID_EPISODE);
-
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 336, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 336, 90, 28, ID_QUIT);
+    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 438, 90, 28, ID_PLAY);
+    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 438, 90, 28, ID_QUIT);
     fill_controls();
 }
 
@@ -646,7 +699,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(378));
+    SetRect(&rc, 0, 0, scale(376), scale(480));
     AdjustWindowRect(&rc, style, FALSE);
     hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);

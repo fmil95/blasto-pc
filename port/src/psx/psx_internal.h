@@ -113,6 +113,9 @@ int render_init(int hardware, int scale);
 /* blasto.ini video options (platform.c) */
 extern int psx_opt_pillarbox; /* pillarbox=: 1 keeps 4:3 with bars, 0 stretches to the window */
 extern int psx_opt_dither;    /* dither=: 0 turns off the PS1's dithering of shaded polygons */
+extern int psx_opt_bilinear;  /* scaling=: 1 (bilinear) smooths the picture as it is scaled to the window */
+extern int psx_opt_filter;    /* filter=: 1 (bilinear) smooths textures (hardware renderer) */
+extern int psx_opt_antialias; /* antialias=: 0, 2, 4 or 8 samples a pixel (hardware renderer) */
 extern int psx_opt_vsync;     /* vsync=: 1 waits for the monitor's refresh (hardware renderer) */
 int render_is_hardware(void);
 void render_fill(int x, int y, int w, int h, uint16_t color);

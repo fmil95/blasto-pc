@@ -131,6 +131,9 @@ static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the scr
 int psx_opt_pillarbox = 1;
 int psx_opt_dither = 1;
 int psx_opt_vsync = 1;
+int psx_opt_bilinear = 0;
+int psx_opt_filter = 0;
+int psx_opt_antialias = 0;
 static double mouse_speed = 1.0; /* mouse_sensitivity= */
 static int mouse_invert;         /* mouse_invert=1: pushing the mouse forward looks down */
 
@@ -222,6 +225,19 @@ static void load_config(int argc, char **argv)
             {
                 psx_opt_vsync = atoi(line + 6) != 0;
             }
+            if (strncmp(line, "scaling=", 8) == 0)
+            {
+                psx_opt_bilinear = _stricmp(line + 8, "bilinear") == 0;
+            }
+            if (strncmp(line, "filter=", 7) == 0)
+            {
+                psx_opt_filter = _stricmp(line + 7, "bilinear") == 0;
+            }
+            if (strncmp(line, "antialias=", 10) == 0)
+            {
+                int n = atoi(line + 10);
+                psx_opt_antialias = n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0;
+            }
             if (strncmp(line, "mouse_invert=", 13) == 0)
             {
                 mouse_invert = atoi(line + 13) != 0;
@@ -289,7 +305,8 @@ static void paint(HDC dc)
     PatBlt(dc, x + w, y, cw - x - w, h, BLACKNESS);
     frame_info.bmiHeader.biWidth = frame_w;
     frame_info.bmiHeader.biHeight = -frame_h;
-    SetStretchBltMode(dc, COLORONCOLOR);
+    SetStretchBltMode(dc, psx_opt_bilinear ? HALFTONE : COLORONCOLOR);
+    SetBrushOrgEx(dc, 0, 0, NULL);
     StretchDIBits(dc, x, y, w, h, 0, 0, frame_w, frame_h, frame_pixels, &frame_info, DIB_RGB_COLORS, SRCCOPY);
 }
 

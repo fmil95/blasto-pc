@@ -116,6 +116,9 @@ card image, which PS1 emulators can also read.
 | `resolution` | `WIDTHxHEIGHT@HZ`, for example `1920x1080@60`: the window's size, or the monitor's mode in fullscreen and borderless | `960x720` |
 | `renderer` | `hardware` (Direct3D 11) or `software` | `hardware` |
 | `scale` | Internal resolution of the hardware renderer: `1` to `8` times the PS1's, or `0` to follow the screen | `4` |
+| `scaling` | How the picture is scaled to the window: `nearest` keeps hard pixels, `bilinear` smooths them | `nearest` |
+| `filter` | Texture filtering of the hardware renderer: `off` or `bilinear` | `off` |
+| `antialias` | Antialiasing of polygon edges in the hardware renderer: `0` (off), `2`, `4` or `8` samples a pixel | `0` |
 | `pillarbox` | `1` keeps the 4:3 picture; `0` stretches it to the window | `1` |
 | `dither` | `1` keeps the PS1's dithering; `0` gives full colour without banding | `1` |
 | `vsync` | `1` waits for the monitor's refresh, and runs the game's clock from it when the monitor is at 60 or 120 Hz | `1` |
