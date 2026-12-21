@@ -238,6 +238,10 @@ static void load_config(int argc, char **argv)
                 int n = atoi(line + 10);
                 psx_opt_antialias = n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0;
             }
+            if (strncmp(line, "stable_geometry=", 16) == 0)
+            {
+                psx_exact_on = atoi(line + 16) != 0;
+            }
             if (strncmp(line, "mouse_invert=", 13) == 0)
             {
                 mouse_invert = atoi(line + 13) != 0;
@@ -1280,7 +1284,7 @@ PSXAPI int psx_main(int argc, char **argv)
         int h = display_mode == DISPLAY_BORDERLESS && !res_given ? GetSystemMetrics(SM_CYSCREEN) : res_h;
         render_scale = (h + 239) / 240;
     }
-    render_init(render_hw, render_scale);
+    psx_exact_on = render_init(render_hw, render_scale) && psx_exact_on; /* the software renderer has no use for it */
     psx_gte_init();
     init_boot_params();
     trace_init();

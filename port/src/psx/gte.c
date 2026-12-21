@@ -7,6 +7,7 @@
  * coprocessor interface: the gte_* macros of inline_c.h call these
  * functions directly.
  */
+#include <math.h>
 #include <string.h>
 
 #include "inline_c.h"
@@ -36,6 +37,7 @@ typedef struct
     int32_t dqb;
     int16_t zsf3, zsf4;
     uint32_t flag;
+    PsxExact exact[3]; /* SXY0..2 before rounding (exact.c) */
 } Gte;
 
 static Gte g;
@@ -184,6 +186,11 @@ static uint32_t divide(uint32_t h, uint32_t sz)
     return r > 0x1FFFF ? 0x1FFFF : (uint32_t)r;
 }
 
+static uint32_t sxy_word(int i)
+{
+    return ((uint32_t)(uint16_t)g.sxy[i][1] << 16) | (uint16_t)g.sxy[i][0];
+}
+
 /* ---- FIFOs ---------------------------------------------------------------------- */
 
 static void push_sz(uint16_t z)
@@ -202,6 +209,9 @@ static void push_sxy(int32_t x, int32_t y)
     g.sxy[1][1] = g.sxy[2][1];
     g.sxy[2][0] = x;
     g.sxy[2][1] = y;
+    g.exact[0] = g.exact[1];
+    g.exact[1] = g.exact[2];
+    g.exact[2].ok = 0;
 }
 
 static void push_color(void)
@@ -244,6 +254,18 @@ static void rtp(int i, int sf, int last)
     mac0_check(sxv);
     mac0_check(syv);
     push_sxy(lim_sxy(1, sxv >> 16), lim_sxy(2, syv >> 16));
+    if (psx_exact_on && m3 >= 4096)
+    {
+        /* the same projection without rounding, or the limits on its parts */
+        PsxExact *e = &g.exact[2];
+        double k = (double)g.h / (double)m3;
+
+        e->x = (float)(g.ofx / 65536.0 + (double)m1 * k);
+        e->y = (float)(g.ofy / 65536.0 + (double)m2 * k);
+        e->z = (float)((double)m3 / 4096.0);
+        e->word = sxy_word(2);
+        e->ok = 1;
+    }
     if (last)
     {
         int64_t m0 = (int64_t)g.dqb + (int64_t)g.dqa * div;
@@ -369,6 +391,14 @@ void psx_gte_op(unsigned long cmd)
                          (int64_t)g.sxy[1][0] * g.sxy[0][1] - (int64_t)g.sxy[2][0] * g.sxy[1][1];
             mac0_check(m0);
             g.mac[0] = (int32_t)m0;
+            if (g.exact[0].ok && g.exact[1].ok && g.exact[2].ok)
+            {
+                /* which way it faces, from where it really is */
+                const PsxExact *a = &g.exact[0], *b = &g.exact[1], *c = &g.exact[2];
+                double area = ((double)b->x - a->x) * ((double)c->y - a->y) - ((double)b->y - a->y) * ((double)c->x - a->x);
+
+                g.mac[0] = area > 2e9 ? 2000000000 : area < -2e9 ? -2000000000 : area > 0 ? (int32_t)ceil(area) : (int32_t)floor(area);
+            }
             break;
         }
         case 0x0C: /* OP */
@@ -576,6 +606,7 @@ void psx_gte_ldsxy3(long a, long b, long c)
     g.sxy[1][1] = (int16_t)(b >> 16);
     g.sxy[2][0] = (int16_t)c;
     g.sxy[2][1] = (int16_t)(c >> 16);
+    g.exact[0].ok = g.exact[1].ok = g.exact[2].ok = 0;
 }
 
 void psx_gte_ldsz3(long a, long b, long c)
@@ -679,38 +710,40 @@ void psx_gte_SetDQB(long b)
 
 /* ---- stores --------------------------------------------------------------------------- */
 
-static uint32_t sxy_word(int i)
+/* SXYi stored at p */
+static void put_sxy(void *p, int i)
 {
-    return ((uint32_t)(uint16_t)g.sxy[i][1] << 16) | (uint16_t)g.sxy[i][0];
+    *(uint32_t *)p = sxy_word(i);
+    psx_exact_store(p, sxy_word(i), &g.exact[i]);
 }
 
-void psx_gte_stsxy(void *p) { *(uint32_t *)p = sxy_word(2); }
-void psx_gte_stsxy0(void *p) { *(uint32_t *)p = sxy_word(0); }
-void psx_gte_stsxy1(void *p) { *(uint32_t *)p = sxy_word(1); }
-void psx_gte_stsxy2(void *p) { *(uint32_t *)p = sxy_word(2); }
+void psx_gte_stsxy(void *p) { put_sxy(p, 2); }
+void psx_gte_stsxy0(void *p) { put_sxy(p, 0); }
+void psx_gte_stsxy1(void *p) { put_sxy(p, 1); }
+void psx_gte_stsxy2(void *p) { put_sxy(p, 2); }
 
 void psx_gte_stsxy3(void *a, void *b, void *c)
 {
-    *(uint32_t *)a = sxy_word(0);
-    *(uint32_t *)b = sxy_word(1);
-    *(uint32_t *)c = sxy_word(2);
+    put_sxy(a, 0);
+    put_sxy(b, 1);
+    put_sxy(c, 2);
 }
 
 void psx_gte_stsxy3c(void *p)
 {
     uint32_t *l = (uint32_t *)p;
-    l[0] = sxy_word(0);
-    l[1] = sxy_word(1);
-    l[2] = sxy_word(2);
+    put_sxy(&l[0], 0);
+    put_sxy(&l[1], 1);
+    put_sxy(&l[2], 2);
 }
 
 /* SXY0..2 into a primitive: the first at byte `first`, then every `stride`. */
 void psx_gte_stsxy3_stride(void *prim, int first, int stride)
 {
     uint8_t *b = (uint8_t *)prim + first;
-    *(uint32_t *)b = sxy_word(0);
-    *(uint32_t *)(b + stride) = sxy_word(1);
-    *(uint32_t *)(b + 2 * stride) = sxy_word(2);
+    put_sxy(b, 0);
+    put_sxy(b + stride, 1);
+    put_sxy(b + 2 * stride, 2);
 }
 
 void psx_gte_stsz(void *p) { *(int32_t *)p = g.sz[3]; }
@@ -798,6 +831,35 @@ void psx_gte_stir(void *a, void *b, void *c)
     *(int32_t *)a = g.ir[1];
     *(int32_t *)b = g.ir[2];
     *(int32_t *)c = g.ir[3];
+}
+
+void psx_exact_mfc2(int r, PsxExact *e)
+{
+    *e = g.exact[r - 12];
+}
+
+void psx_exact_mtc2(int r, const PsxExact *e)
+{
+    if (psx_exact_on && e->ok && e->word == sxy_word(r - 12))
+    {
+        g.exact[r - 12] = *e;
+    }
+}
+
+/* gtedraw.s splits a near polygon at an edge's middle, rounded to whole units:
+ * off the edge its unsplit neighbour draws, leaving pinholes between them. */
+void psx_exact_middle(const void *a, const void *b)
+{
+    PsxExact p, q, *e = &g.exact[2];
+
+    if (e->ok && psx_exact_load(a, *(const uint32_t *)a, &p) && psx_exact_load(b, *(const uint32_t *)b, &q))
+    {
+        double z = (double)p.z + q.z;
+
+        e->x = (float)(((double)p.x * p.z + (double)q.x * q.z) / z);
+        e->y = (float)(((double)p.y * p.z + (double)q.y * q.z) / z);
+        e->z = (float)(z / 2);
+    }
 }
 
 /* ---- state for libgte.c ---------------------------------------------------------------- */
@@ -910,6 +972,7 @@ void psx_gte_mtc2(int r, unsigned long v)
         case 12: case 13: case 14:
             g.sxy[r - 12][0] = (int16_t)v;
             g.sxy[r - 12][1] = (int16_t)(v >> 16);
+            g.exact[r - 12].ok = 0;
             break;
         case 15:
             push_sxy((int16_t)v, (int16_t)(v >> 16));

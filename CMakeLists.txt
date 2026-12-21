@@ -33,6 +33,7 @@ add_library(psx SHARED
     ${PORT}/src/psx/trace.c
     ${PORT}/src/psx/vsync.c
     ${PORT}/src/psx/gte.c
+    ${PORT}/src/psx/exact.c
     ${PORT}/src/psx/libgte.c
     ${PORT}/src/psx/cd.c
     ${PORT}/src/psx/mdec.c

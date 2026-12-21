@@ -79,7 +79,7 @@ static const char shader_src[] =
     "\n"
     "struct VI\n"
     "{\n"
-    "    float2 pos : POSITION;\n"
+    "    float3 pos : POSITION; /* z: depth, 1 when there is none */\n"
     "    float3 col : COLOR;\n"
     "    float2 uv : TEXCOORD0;\n"
     "    uint tex : TEXCOORD1;\n"
@@ -90,8 +90,8 @@ static const char shader_src[] =
     "struct VO\n"
     "{\n"
     "    float4 pos : SV_Position;\n"
-    "    noperspective centroid float3 col : COLOR;\n"
-    "    noperspective centroid float2 uv : TEXCOORD0;\n"
+    "    centroid float3 col : COLOR;\n"
+    "    centroid float2 uv : TEXCOORD0;\n"
     "    nointerpolation uint tex : TEXCOORD1;\n"
     "    nointerpolation uint clut : TEXCOORD2;\n"
     "    nointerpolation uint twin : TEXCOORD3;\n"
@@ -103,8 +103,9 @@ static const char shader_src[] =
     "    VO o;\n"
     "    /* half a sample right and down: sample centres land on the PS1's\n"
     "     * pixel corners (not with filtering or antialiasing) */\n"
-    "    float2 p = i.pos + ((g_misc.w & 3) != 0 ? 0.0 : 0.5 / float(g_misc.x));\n"
-    "    o.pos = float4(p.x / 512.0 - 1.0, 1.0 - p.y / 256.0, 0.0, 1.0);\n"
+    "    float2 p = i.pos.xy + ((g_misc.w & 3) != 0 ? 0.0 : 0.5 / float(g_misc.x));\n"
+    "    /* with a depth, colours and texture coordinates follow the perspective */\n"
+    "    o.pos = float4((p.x / 512.0 - 1.0) * i.pos.z, (1.0 - p.y / 256.0) * i.pos.z, 0.0, i.pos.z);\n"
     "    o.col = i.col;\n"
     "    o.uv = i.uv;\n"
     "    o.tex = i.tex;\n"
@@ -332,7 +333,7 @@ static const char shader_src[] =
 
 typedef struct
 {
-    float x, y;
+    float x, y, z;
     float r, g, b;
     float u, v;
     uint32_t tex;  /* tpage x | tpage y << 10 | mode << 19 | flags << 21 */
@@ -488,13 +489,13 @@ static void copy_vram(void)
 static int create_objects(void)
 {
     static const D3D11_INPUT_ELEMENT_DESC elems[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 4, DXGI_FORMAT_R16G16B16A16_UINT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 4, DXGI_FORMAT_R16G16B16A16_UINT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     static const float zero[4] = {0, 0, 0, 0};
     D3D11_BUFFER_DESC bd;
@@ -893,6 +894,7 @@ static void put(Vtx *o, const uint32_t w[3], float x, float y, const GpuVertex *
 {
     o->x = x;
     o->y = y;
+    o->z = 1;
     o->r = col->r;
     o->g = col->g;
     o->b = col->b;
@@ -939,6 +941,18 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
     int y0 = MIN3(a->y, b->y, c->y), y1 = MAX3(a->y, b->y, c->y) - 1;
     int pass[2], blend[2], n, i;
 
+    if (st->exact)
+    {
+        double fx0 = MIN3(a->ex, b->ex, c->ex), fx1 = MAX3(a->ex, b->ex, c->ex);
+        double fy0 = MIN3(a->ey, b->ey, c->ey), fy1 = MAX3(a->ey, b->ey, c->ey);
+
+        /* the pixels it may touch, cut to VRAM */
+        x0 = fx0 < 0 ? 0 : fx0 > 1024 ? 1024 : (int)fx0;
+        y0 = fy0 < 0 ? 0 : fy0 > 512 ? 512 : (int)fy0;
+        x1 = fx1 < 0 ? -1 : fx1 > 1023 ? 1023 : (int)fx1;
+        y1 = fy1 < 0 ? -1 : fy1 > 511 ? 511 : (int)fy1;
+        area = 1;
+    }
     if (area == 0 || !clip_box(st, &x0, &y0, &x1, &y1))
     {
         return;
@@ -959,6 +973,21 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
         put(&o[0], w, (float)a->x, (float)a->y, a, a->u, a->v);
         put(&o[1], w, (float)b->x, (float)b->y, st->gouraud ? b : a, b->u, b->v);
         put(&o[2], w, (float)c->x, (float)c->y, st->gouraud ? c : a, c->u, c->v);
+        if (st->exact)
+        {
+            const GpuVertex *in[3];
+            int k;
+
+            in[0] = a;
+            in[1] = b;
+            in[2] = c;
+            for (k = 0; k < 3; k++)
+            {
+                o[k].x = in[k]->ex;
+                o[k].y = in[k]->ey;
+                o[k].z = in[k]->ez;
+            }
+        }
         set_limits(o, 3, MIN3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->u, b->u, c->u), MAX3(a->v, b->v, c->v));
     }
     LeaveCriticalSection(&lock);

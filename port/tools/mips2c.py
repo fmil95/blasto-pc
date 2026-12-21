@@ -23,6 +23,10 @@ the CPU does:
   registers by number, and each command calls psx_gte_op;
 - an ordering-table slot (`andi rd, rs, 0x1FFC`) past the table's far end
   is clamped to the far end instead of wrapping to the near end;
+- the registers that carry projected vertices (XY_REGS) each have an
+  `x_...` beside them with the vertex's exact position (exact.c), carried
+  along where the vertex is loaded, stored, moved to or from the GTE, or
+  shifted;
 - ordering-table links made from a primitive's address (`and rd, prim,
   0xFFFFFF` stored into an OT entry) use psx_link, as libgpu does.
 
@@ -43,6 +47,11 @@ GTE_OPS = {
     "rtps": 0x0180001, "rtpt": 0x0280030, "nclip": 0x1400006, "avsz3": 0x158002D,
     "avsz4": 0x168002E, "dpcs": 0x0780010, "ncct": 0x118043F,
 }
+
+# Registers that hold a projected vertex's x, y word somewhere.
+XY_REGS = {"t5", "t6", "t7", "s0", "s1", "s2"}
+SXY = {"$12", "$13", "$14"}
+
 
 # The C signature of each routine (as its callers declare it); arguments go
 # to a0-a3 in order.
@@ -354,6 +363,32 @@ def cond(ins):
     return None, a[0]
 
 
+def emit_xy(ins, out):
+    """The exact position's part of an instruction, around its C `out`."""
+    a = ins.args
+    d = a[0].lstrip("$") if a else ""
+    if ins.op == "swc2" and a[0] in SXY:
+        st = f"psx_gte_stsxy{int(a[0][1:]) - 12}({mem(a[1])});"
+        if a[0] == "$14" and a[1] == "0x8($a1)":
+            # the new corner of a polygon split in two, in the middle of the
+            # edge from $a0's to $a1's (which it replaces)
+            return f"psx_exact_middle({mem('0x8($a0)')}, {mem(a[1])}); " + st
+        return st
+    if d not in XY_REGS:
+        return out
+    if ins.op == "lw" and a[0] not in a[1]:  # not a pointer followed
+        return f"{out} psx_exact_load({mem(a[1])}, {d}, &x_{d});"
+    if ins.op == "sw":
+        return f"{out} psx_exact_store({mem(a[1])}, {d}, &x_{d});"
+    if ins.op == "mfc2" and a[1] in SXY:
+        return f"{out} psx_exact_mfc2({a[1][1:]}, &x_{d});"
+    if ins.op == "mtc2" and a[1] in SXY:
+        return f"{out} psx_exact_mtc2({a[1][1:]}, &x_{d});"
+    if ins.op == "addu" and a[1] == a[0] and a[2] != "$zero":
+        return f"ld_ = {d}; {out} psx_exact_move(&x_{d}, ld_, {d});"
+    return out
+
+
 def translate(fname, body, out):
     # every instruction's address, checked against the labels the file has
     start = int(fname[5:], 16)
@@ -376,6 +411,8 @@ def translate(fname, body, out):
 
     def one(ins, nxt, indent):
         c = emit_insn(ins, fname, nxt)
+        if not isinstance(c, tuple):
+            c = emit_xy(ins, c)
         if TRACE and not isinstance(c, tuple):
             c = f"trace_line_ = {ins.line}; " + c
         if isinstance(c, tuple):
@@ -453,6 +490,7 @@ def translate(fname, body, out):
     out.append("    u8 stack_[0x100];")
     out.append("    u32 " + ", ".join(decl) + ";")
     out.append("    u32 lo = 0, hi = 0, ld_ = 0;")
+    out.append("    PsxExact " + ", ".join(f"x_{r} = {{0}}" for r in sorted(XY_REGS)) + ";")
     out.append("")
     out += lines
     out.append("ret_:")
@@ -464,6 +502,7 @@ def translate(fname, body, out):
             out.append(f"            goto {r};")
         out.append("    }")
     out.append("    (void)at; (void)lo; (void)hi; (void)ld_;")
+    out.append("    " + " ".join(f"(void)x_{r};" for r in sorted(XY_REGS)))
     out.append("}")
     out.append("")
 

@@ -15,6 +15,7 @@
 #ifndef PSX_INTERNAL_H
 #define PSX_INTERNAL_H
 
+#include "psxpc.h"
 #include <stdint.h>
 #include <sys/types.h>
 #include "psxapi.h"
@@ -35,7 +36,7 @@ int vsync_ticking(void);   /* the monitor's blanks can clock the game's */
 int vsync_take_tick(void); /* a blank came since the last call */ /* platform.c: PutDispEnv switched the display */
 
 /* trace.c: the performance tracer (trace=1) */
-enum { TR_FRAME, TR_WAIT, TR_TRI, TR_RECT, TR_LINE, TR_FILL, TR_LOAD, TR_MOVE, TR_STORE, TR_SCANOUT, TR_PRESENT, TR_LATE, TR_SHOW, TR_COUNT };
+enum { TR_FRAME, TR_WAIT, TR_TRI, TR_RECT, TR_LINE, TR_FILL, TR_LOAD, TR_MOVE, TR_STORE, TR_SCANOUT, TR_PRESENT, TR_LATE, TR_SHOW, TR_EXACT, TR_ROUNDED, TR_COUNT };
 typedef struct
 {
     int n[TR_COUNT];
@@ -89,6 +90,7 @@ typedef struct
     int x, y;
     uint8_t r, g, b;
     uint8_t u, v;
+    float ex, ey, ez; /* exact position and depth, when GpuState.exact */
 } GpuVertex;
 
 typedef struct
@@ -104,6 +106,7 @@ typedef struct
     int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y; /* texture window, in pixels */
     int dither;
     int set_mask, check_mask;
+    int exact; /* polygons: the vertices have their exact position */
 } GpuState;
 
 /* hardware: try the Direct3D 11 backend, drawing VRAM at `scale` times its
@@ -115,6 +118,8 @@ extern int psx_opt_pillarbox; /* pillarbox=: 1 keeps 4:3 with bars, 0 stretches 
 extern int psx_opt_dither;    /* dither=: 0 turns off the PS1's dithering of shaded polygons */
 extern int psx_opt_bilinear;  /* scaling=: 1 (bilinear) smooths the picture as it is scaled to the window */
 extern int psx_opt_filter;    /* filter=: 1 (bilinear) smooths textures (hardware renderer) */
+extern int psx_exact_on;      /* stable_geometry=: 1 draws polygons from exact positions, with their depth (exact.c) */
+void psx_exact_frame(void);
 extern int psx_opt_antialias; /* antialias=: 0, 2, 4 or 8 samples a pixel (hardware renderer) */
 extern int psx_opt_vsync;     /* vsync=: 1 waits for the monitor's refresh (hardware renderer) */
 int render_is_hardware(void);

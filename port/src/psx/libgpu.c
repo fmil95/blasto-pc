@@ -137,7 +137,8 @@ static int cmd_polygon(const uint32_t *w)
     int textured = (op & 0x04) != 0;
     int n = quad ? 4 : 3;
     GpuVertex v[4];
-    int i, k = 0;
+    int i, k = 0, exact = 0;
+    PsxExact e;
     GpuState s;
 
     memset(v, 0, sizeof(v));
@@ -153,7 +154,15 @@ static int cmd_polygon(const uint32_t *w)
             v[i].g = v[0].g;
             v[i].b = v[0].b;
         }
-        set_xy(&v[i], w[k++]);
+        set_xy(&v[i], w[k]);
+        if (psx_exact_load(&w[k], w[k], &e))
+        {
+            v[i].ex = e.x + draw_ofs_x;
+            v[i].ey = e.y + draw_ofs_y;
+            v[i].ez = e.z;
+            exact++;
+        }
+        k++;
         if (textured)
         {
             set_uv(&v[i], w[k]);
@@ -177,11 +186,18 @@ static int cmd_polygon(const uint32_t *w)
     {
         s.dither = s.dither && gouraud;
     }
-    if (poly_ok(&v[0], &v[1], &v[2]))
+    /* all of it exact or none of it: a mix would tear. The size limit is the
+     * GPU's own, for corners the GTE cut to its range; exact ones are not. */
+    s.exact = exact == n;
+    if (psx_trace_on && psx_exact_on)
+    {
+        trace_count(s.exact ? TR_EXACT : TR_ROUNDED, 1);
+    }
+    if (s.exact || poly_ok(&v[0], &v[1], &v[2]))
     {
         render_triangle(&s, &v[0], &v[1], &v[2]);
     }
-    if (quad && poly_ok(&v[1], &v[2], &v[3]))
+    if (quad && (s.exact || poly_ok(&v[1], &v[2], &v[3])))
     {
         render_triangle(&s, &v[1], &v[2], &v[3]);
     }
@@ -489,7 +505,8 @@ DISPENV *PutDispEnv(DISPENV *env)
 {
     disp = *env;
     disp_switch_time = psx_time();
-    disp_switch_pending = 1; /* shown after the frame's drawing (DrawOTag) */
+    disp_switch_pending = 1;
+    psx_exact_frame(); /* shown after the frame's drawing (DrawOTag) */
     if (psx_trace_on)
     {
         psx_disp_time = psx_time();

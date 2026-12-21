@@ -45,4 +45,24 @@ PSXAPI int psx_setting(const char *key, int fallback);
  * game starts at the beginning. -1 too if there is none. */
 PSXAPI int psx_take_start_episode(void);
 
+/* Stable geometry (exact.c): the exact position and depth of a projected
+ * vertex, kept beside its packed 16-bit x, y (`word`). */
+typedef struct PsxExact
+{
+    float x, y, z; /* screen position as the GTE has it, and depth */
+    unsigned int word;
+    int ok;
+} PsxExact;
+/* A projected word was stored at p, or read from it. */
+PSXAPI void psx_exact_store(const void *p, unsigned int word, const PsxExact *e);
+PSXAPI int psx_exact_load(const void *p, unsigned int word, PsxExact *e);
+/* *dst was copied from *src. */
+PSXAPI void psx_exact_copy(const void *dst, const void *src);
+PSXAPI void psx_exact_move(PsxExact *e, unsigned int was, unsigned int now);
+/* The GTE's SXY register r (12 to 14) was read, or written. */
+PSXAPI void psx_exact_mfc2(int r, PsxExact *e);
+PSXAPI void psx_exact_mtc2(int r, const PsxExact *e);
+/* SXY2 is the middle of the edge between the vertices stored at a and b. */
+PSXAPI void psx_exact_middle(const void *a, const void *b);
+
 #endif /* PSXPC_H */
