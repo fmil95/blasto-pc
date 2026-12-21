@@ -1285,6 +1285,7 @@ PSXAPI int psx_main(int argc, char **argv)
         psx_cd_reset();
         psx_gpu_reset();
         psx_mdec_reset();
+        psx_snd_reset();
         FreeLibrary(module);
         strcpy(name, exec_name);
     }

@@ -1119,3 +1119,19 @@ void SsSeqSetCrescendo(short n, short vol, long v_time)
 {
     SsSepSetCrescendo(n, 0, vol, v_time);
 }
+
+/* The game switches executables: on the PS1 each one carries its own libsnd,
+ * so the next starts with no sequences or banks open. Here the library stays,
+ * and the sequences left open point into the overlay being unloaded. */
+void psx_snd_reset(void)
+{
+    int i;
+
+    SsUtAllKeyOff(0);
+    memset(access_table, 0, sizeof(access_table));
+    memset(vabs, 0, sizeof(vabs));
+    for (i = 0; i < SPU_VOICES; i++)
+    {
+        voice_use[i].owner = OWNER_NONE;
+    }
+}

@@ -78,6 +78,7 @@ void psx_etc_reset(void);
 void psx_cd_reset(void);
 void psx_gpu_reset(void);
 void psx_mdec_reset(void);
+void psx_snd_reset(void); /* closes every sequence and bank */
 
 /* ---- render (render.c picks render_soft.c or render_d3d11.c) ---------- */
 /* The renderer receives decoded GPU work in VRAM coordinates; everything
