@@ -138,7 +138,7 @@ Include it when you report an issue.
 | Action | Keyboard and mouse | Controller (XInput) |
 | --- | --- | --- |
 | Move | W A S D or the arrow keys | D-pad or left stick |
-| Jump | Space | A |
+| Jump; skips each logo at start-up | Space | A |
 | Shoot | Left mouse button | X |
 | Aim (the mouse moves the reticle) | Right mouse button or Q | LB |
 | Special weapon | Middle mouse button or X | B |
