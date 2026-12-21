@@ -8,7 +8,8 @@
  * Sequences: SEQ (one sequence) and SEP (several) files are MIDI-like
  * event streams with running status. The sequencer advances them in real
  * time at each vertical blank: notes, program changes, volume (CC 7), pan
- * (CC 10), pitch bend, tempo, and the libsnd marker (NRPN 99 = 40, then
+ * (CC 10), pitch bend, tempo (FF 51 and three bytes, no length; running
+ * status carries over to it), and the libsnd marker (NRPN 99 = 40, then
  * CC 98 = data), which calls the game's mark callback.
  *
  * Volumes follow libsnd: bank, program and tone volumes and pans combine
@@ -693,7 +694,8 @@ static int track_event(short n, short s, Track *t, int owner, int vab)
     if (status & 0x80)
     {
         t->pos++;
-        if (status < 0xF0)
+        /* the meta status (tempo changes) runs on too */
+        if (status < 0xF0 || status == 0xFF)
         {
             t->running = status;
         }
@@ -792,17 +794,22 @@ static int track_event(short n, short s, Track *t, int owner, int vab)
         case 0xF0:
             if (status == 0xFF)
             {
+                /* libsnd's meta events have no length byte: FF 2F ends the
+                   track, FF 51 is followed by the tempo's three bytes */
                 int type = *t->pos++;
-                int len = *t->pos++;
                 if (type == 0x2F)
                 {
                     return 0;
                 }
-                if (type == 0x51 && len == 3)
+                if (type == 0x51)
                 {
                     t->tempo = (t->pos[0] << 16) | (t->pos[1] << 8) | t->pos[2];
+                    t->pos += 3;
                 }
-                t->pos += len;
+                else
+                {
+                    t->pos += 1 + *t->pos; /* not seen in the game's music */
+                }
             }
             else
             {
