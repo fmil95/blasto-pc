@@ -20,8 +20,10 @@
  * the PS1 tests its pixel's corner: coverage and texture coordinates follow
  * the software renderer's rules at 1x and scale with it above that.
  *
- * Antialiasing (antialias=) makes VRAM a multisampled target, resolved into
- * the copy, which then also serves presents and readbacks. Texture filtering
+ * Antialiasing (antialias=) draws a picture in a multisampled target of its own (ms_tex),
+ * as large as the picture: all of VRAM with 8 samples would be over a gigabyte. Its average
+ * goes to VRAM when something needs it. What is drawn elsewhere, as a shadow's texture, has
+ * no antialiasing. Texture filtering
  * (filter=) blends the four texels around a sample in the shader, after the
  * CLUT lookup, staying inside the primitive's own texels. Both take samples
  * where they really are, without the half-sample shift.
@@ -62,6 +64,7 @@ static const char shader_src[] =
     "    float4 g_vp;  /* present: viewport x, y, w, h */\n"
     "    float4 g_col; /* fill colour */\n"
     "    int4 g_dep;   /* place of the depths in VRAM, x and y; are there any? */\n"
+    "    int4 g_org;   /* place of the target in VRAM, x and y */\n"
     "};\n"
     "Texture2D<float4> g_vram : register(t0);\n"
     "Texture2D<uint> g_upload : register(t1);\n"
@@ -205,7 +208,7 @@ static const char shader_src[] =
     "/* Whether something is clearly nearer, all over the pixel. */\n"
     "bool hidden(VO i)\n"
     "{\n"
-    "    int2 p = int2(i.pos.xy) - g_dep.xy;\n"
+    "    int2 p = int2(i.pos.xy) + g_org.xy - g_dep.xy;\n"
     "#if SAMPLES > 1\n"
     "    float d = 1.0;\n"
     "    [unroll] for (int k = 0; k < SAMPLES; k++)\n"
@@ -233,7 +236,7 @@ static const char shader_src[] =
     "PO prim(VO i)\n"
     "{\n"
     "    uint fl = i.tex >> 22;\n"
-    "    int2 np = int2(i.pos.xy) / g_misc.x;\n"
+    "    int2 np = (int2(i.pos.xy) + g_org.xy) / g_misc.x;\n"
     "    bool full = g_misc.z != 0;\n"
     "    float3 col = full ? i.col : floor(i.col + 0.001);\n"
     "    bool semi = (fl & 4u) != 0u;\n"
@@ -379,6 +382,11 @@ static const char shader_src[] =
     "    return g_vram.Load(int3(s, 0));\n"
     "}\n"
     "\n"
+    "float4 ps_begin(float4 p : SV_Position) : SV_Target\n"
+    "{\n"
+    "    return g_vram.Load(int3(int2(p.xy) + g_org.xy, 0));\n"
+    "}\n"
+    "\n"
     "float4 ps_fill(float4 p : SV_Position) : SV_Target\n"
     "{\n"
     "    return g_col;\n"
@@ -477,6 +485,7 @@ typedef struct
     float vp[4];
     float col[4];
     int dep[4];
+    int org[4];
 } Consts;
 
 #define MAX_VERTS (3 * 131072)
@@ -484,16 +493,23 @@ typedef struct
 
 static CRITICAL_SECTION lock;
 static int scale, vram_w, vram_h;
-static int samples = 1; /* a VRAM pixel's, when antialiasing */
+static int samples = 1; /* a pixel's, in the pictures, when antialiasing */
 static ID3D11Device *dev;
 static ID3D11DeviceContext *ctx;
 static ID3D11Texture2D *vram_tex, *read_tex, *upload_tex, *enc_tex, *staging_tex;
 static ID3D11RenderTargetView *vram_rtv, *enc_rtv, *back_rtv;
 static ID3D11ShaderResourceView *vram_srv, *read_srv, *upload_srv;
+static ID3D11Texture2D *ms_tex, *flat_tex; /* the picture being drawn, when antialiasing; its samples averaged */
+static ID3D11RenderTargetView *ms_rtv;
+static int ms_w, ms_h;    /* their size; -1: they cannot be made */
+static D3D11_RECT ms_at;  /* the picture's place in VRAM */
+static int ms_on;         /* there is one */
+static int ms_new;        /* it has what VRAM does not have yet */
+static int batch_ms;      /* the batch is for it */
 static ID3D11Buffer *vb, *cb;
 static ID3D11InputLayout *layout;
 static ID3D11VertexShader *vs_prim, *vs_full;
-static ID3D11PixelShader *ps_prim, *ps_upload, *ps_move, *ps_fill, *ps_encode, *ps_present;
+static ID3D11PixelShader *ps_prim, *ps_upload, *ps_move, *ps_fill, *ps_encode, *ps_present, *ps_begin;
 static ID3D11BlendState *blend_states[BLEND_COUNT];
 static ID3D11RasterizerState *raster;
 static ID3D11Texture2D *depth_tex; /* the nearest depths of a part of VRAM: where a picture is drawn */
@@ -595,18 +611,29 @@ static int make_blend(D3D11_BLEND src, D3D11_BLEND dst, D3D11_BLEND_OP op, ID3D1
     return SUCCEEDED(ID3D11Device_CreateBlendState(dev, &d, out));
 }
 
-/* read_tex = vram_tex, its samples averaged */
-static void copy_vram(void)
+static void release_ms(void)
 {
-    if (samples > 1)
+    if (ms_rtv != NULL) ID3D11RenderTargetView_Release(ms_rtv);
+    if (ms_tex != NULL) ID3D11Texture2D_Release(ms_tex);
+    if (flat_tex != NULL) ID3D11Texture2D_Release(flat_tex);
+    ms_rtv = NULL;
+    ms_tex = flat_tex = NULL;
+}
+
+static int make_ms(int w, int h)
+{
+    release_ms();
+    ms_w = w;
+    ms_h = h;
+    if (!make_texture(w, h, samples, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &ms_tex) ||
+        !make_texture(w, h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &flat_tex) ||
+        FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)ms_tex, NULL, &ms_rtv)))
     {
-        ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)read_tex, 0, (ID3D11Resource *)vram_tex, 0,
-                                               DXGI_FORMAT_R8G8B8A8_UNORM);
+        release_ms();
+        ms_w = -1;
+        return 0;
     }
-    else
-    {
-        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read_tex, (ID3D11Resource *)vram_tex);
-    }
+    return 1;
 }
 
 static int create_objects(void)
@@ -634,17 +661,14 @@ static int create_objects(void)
         UINT quality = 0;
 
         if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(dev, DXGI_FORMAT_R8G8B8A8_UNORM, samples, &quality)) &&
-            quality > 0 &&
-            make_texture(vram_w, vram_h, samples, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT,
-                         0, &vram_tex))
+            quality > 0 && make_ms(psx_wide_width() * scale, 240 * scale))
         {
             break;
         }
-        psx_log("d3d11: no %dx antialiasing at %dx%d\n", samples, vram_w, vram_h);
+        psx_log("d3d11: no %dx antialiasing at %dx%d\n", samples, psx_wide_width() * scale, 240 * scale);
     }
-    if ((samples <= 1 &&
-         !make_texture(vram_w, vram_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                       D3D11_USAGE_DEFAULT, 0, &vram_tex)) ||
+    if (!make_texture(vram_w, vram_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                      D3D11_USAGE_DEFAULT, 0, &vram_tex) ||
         !make_texture(vram_w, vram_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0,
                       &read_tex) ||
         !make_texture(1024, psx_vram_h, 1, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &upload_tex) ||
@@ -656,8 +680,7 @@ static int create_objects(void)
     }
     if (FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_rtv)) ||
         FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)enc_tex, NULL, &enc_rtv)) ||
-        (samples <= 1 &&
-         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_srv))) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)vram_tex, NULL, &vram_srv)) ||
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)read_tex, NULL, &read_srv)) ||
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)upload_tex, NULL, &upload_srv)))
     {
@@ -705,7 +728,8 @@ static int create_objects(void)
     hr = ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &vs_full);
     ID3D10Blob_Release(code);
     if (FAILED(hr) || !make_ps("ps_prim", &ps_prim) || !make_ps("ps_upload", &ps_upload) || !make_ps("ps_move", &ps_move) ||
-        !make_ps("ps_fill", &ps_fill) || !make_ps("ps_encode", &ps_encode) || !make_ps("ps_present", &ps_present))
+        !make_ps("ps_fill", &ps_fill) || !make_ps("ps_encode", &ps_encode) || !make_ps("ps_present", &ps_present) ||
+        !make_ps("ps_begin", &ps_begin))
     {
         return 0;
     }
@@ -746,7 +770,7 @@ static int create_objects(void)
     }
 
     ID3D11DeviceContext_ClearRenderTargetView(ctx, vram_rtv, zero);
-    copy_vram();
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read_tex, (ID3D11Resource *)vram_tex);
     return 1;
 }
 
@@ -784,6 +808,7 @@ int d3d_init(int s)
 
 /* ---- passes ------------------------------------------------------------------------ */
 
+/* misc[3] = 1: for a target without the antialiasing there is. */
 static void set_consts(const Consts *c)
 {
     D3D11_MAPPED_SUBRESOURCE m;
@@ -796,7 +821,7 @@ static void set_consts(const Consts *c)
          * of the PS1's 5 bits a channel, which bands without the dither.
          * Texels and uploads are still exact n/31 and read back as 5 bits. */
         ((Consts *)m.pData)->misc[2] = !psx_opt_dither;
-        ((Consts *)m.pData)->misc[3] = (psx_opt_filter ? OPT_FILTER : 0) | (samples > 1 ? OPT_MSAA : 0) |
+        ((Consts *)m.pData)->misc[3] = (psx_opt_filter ? OPT_FILTER : 0) | (samples > 1 && !c->misc[3] ? OPT_MSAA : 0) |
                                        (psx_opt_bilinear ? OPT_BILINEAR : 0);
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
     }
@@ -849,7 +874,8 @@ static D3D11_RECT vram_rect(int x, int y, int w, int h)
     return r;
 }
 
-static void draw_ranges(int blend)
+/* at: the target's place in VRAM; NULL: it is VRAM */
+static void draw_ranges(int blend, const D3D11_RECT *at)
 {
     int i;
 
@@ -861,12 +887,12 @@ static void draw_ranges(int blend)
         {
             ID3D11DeviceContext_OMSetBlendState(ctx, blend_states[ranges[i].blend], NULL, 0xFFFFFFFF);
         }
-        else
+        if (at != NULL)
         {
-            sc.left -= depth_at.left;
-            sc.right -= depth_at.left;
-            sc.top -= depth_at.top;
-            sc.bottom -= depth_at.top;
+            sc.left -= at->left;
+            sc.right -= at->left;
+            sc.top -= at->top;
+            sc.bottom -= at->top;
         }
         ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &sc);
         ID3D11DeviceContext_Draw(ctx, ranges[i].count, ranges[i].start);
@@ -908,19 +934,12 @@ static int make_depth(int w, int h)
     return 1;
 }
 
-/* The nearest depths of the batch, which is in vb, into the target for them. Returns whether there are any. */
-static int draw_depths(void)
+/* Where the batch draws. */
+static D3D11_RECT batch_area(void)
 {
-    ID3D11ShaderResourceView *none = NULL;
-    D3D11_RECT at;
-    D3D11_VIEWPORT vp;
+    D3D11_RECT at = ranges[0].scissor;
     int i;
 
-    if (depths == 0 || depth_w < 0)
-    {
-        return 0;
-    }
-    at = ranges[0].scissor;
     for (i = 1; i < nranges; i++)
     {
         const D3D11_RECT *r = &ranges[i].scissor;
@@ -930,6 +949,21 @@ static int draw_depths(void)
         at.right = r->right > at.right ? r->right : at.right;
         at.bottom = r->bottom > at.bottom ? r->bottom : at.bottom;
     }
+    return at;
+}
+
+/* The nearest depths of the batch, which is in vb, into the target for them. Returns whether there are any. */
+static int draw_depths(void)
+{
+    ID3D11ShaderResourceView *none = NULL;
+    D3D11_RECT at;
+    D3D11_VIEWPORT vp;
+
+    if (depths == 0 || depth_w < 0)
+    {
+        return 0;
+    }
+    at = batch_area();
     ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &none);
     if (depth_old || at.left < depth_at.left || at.top < depth_at.top || at.right > depth_at.right || at.bottom > depth_at.bottom)
     {
@@ -955,8 +989,113 @@ static int draw_depths(void)
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     ID3D11DeviceContext_VSSetShader(ctx, vs_depth, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, ps_depth, NULL, 0);
-    draw_ranges(0);
+    draw_ranges(0, &depth_at);
     return 1;
+}
+
+/* ---- the antialiased picture --------------------------------------------------------- */
+
+static int inside(const D3D11_RECT *a, const D3D11_RECT *b)
+{
+    return a->left >= b->left && a->top >= b->top && a->right <= b->right && a->bottom <= b->bottom;
+}
+
+/* Whether what is drawn in this part of VRAM is a picture, or part of the one there is. */
+static int for_ms(const D3D11_RECT *sc)
+{
+    return samples > 1 && ms_w >= 0 &&
+           ((ms_on && inside(sc, &ms_at)) || (sc->right - sc->left >= 256 * scale && sc->bottom - sc->top >= 200 * scale));
+}
+
+/* VRAM gets what was drawn; more can be. */
+static void ms_resolve(void)
+{
+    D3D11_BOX box;
+
+    if (!ms_on || !ms_new)
+    {
+        return;
+    }
+    box.left = box.top = box.front = 0;
+    box.right = ms_at.right - ms_at.left;
+    box.bottom = ms_at.bottom - ms_at.top;
+    box.back = 1;
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+    ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)flat_tex, 0, (ID3D11Resource *)ms_tex, 0,
+                                           DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)vram_tex, 0, ms_at.left, ms_at.top, 0,
+                                              (ID3D11Resource *)flat_tex, 0, &box);
+    ms_new = 0;
+}
+
+static int ms_meets(int x, int y, int w, int h)
+{
+    D3D11_RECT r = vram_rect(x & 1023, y & psx_vram_ymask, w, h);
+
+    /* one that goes round VRAM's edges may be anywhere */
+    return ms_on && (r.right > vram_w || r.bottom > vram_h ||
+                     (r.left < ms_at.right && r.right > ms_at.left && r.top < ms_at.bottom && r.bottom > ms_at.top));
+}
+
+/* Before VRAM is written there in another way: the picture is over. */
+static void ms_leave(int x, int y, int w, int h)
+{
+    if (ms_meets(x, y, w, h))
+    {
+        ms_resolve();
+        ms_on = 0;
+    }
+}
+
+/* The target for a picture at `at`, with what VRAM has there. */
+static int ms_begin(const D3D11_RECT *at)
+{
+    D3D11_RECT all;
+    Consts c;
+    int w = at->right - at->left, h = at->bottom - at->top;
+
+    if (ms_on && inside(at, &ms_at))
+    {
+        return 1;
+    }
+    ms_resolve();
+    ms_on = 0;
+    if ((w > ms_w || h > ms_h) && !make_ms(w > ms_w ? w : ms_w, h > ms_h ? h : ms_h))
+    {
+        psx_log("d3d11: no antialiasing for a picture of %dx%d\n", w, h);
+        return 0;
+    }
+    ms_at = *at;
+    ms_on = 1;
+    memset(&c, 0, sizeof(c));
+    c.org[0] = at->left;
+    c.org[1] = at->top;
+    set_consts(&c);
+    bind_target(ms_rtv, vram_srv, NULL, w, h);
+    all.left = all.top = 0;
+    all.right = w;
+    all.bottom = h;
+    run_pass(ps_begin, &all);
+    return 1;
+}
+
+/* The batch's target. */
+static void bind_batch(int to_ms)
+{
+    D3D11_VIEWPORT vp;
+
+    bind_target(to_ms ? ms_rtv : vram_rtv, read_srv, NULL, vram_w, vram_h);
+    if (to_ms)
+    {
+        /* VRAM's own pixels, moved */
+        vp.TopLeftX = (float)-ms_at.left;
+        vp.TopLeftY = (float)-ms_at.top;
+        vp.Width = (float)vram_w;
+        vp.Height = (float)vram_h;
+        vp.MinDepth = 0;
+        vp.MaxDepth = 1;
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    }
 }
 
 static void join_tiles(void);
@@ -968,7 +1107,7 @@ static void flush(void)
     D3D11_MAPPED_SUBRESOURCE m;
     UINT stride = sizeof(Vtx), offset = 0;
     Consts c;
-    int hides;
+    int hides, to_ms = 0;
 
     batch++;
     if (nverts == 0)
@@ -987,8 +1126,26 @@ static void flush(void)
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)vb, 0);
 
     memset(&c, 0, sizeof(c));
+    if (samples > 1)
+    {
+        D3D11_RECT at = batch_area();
+
+        to_ms = batch_ms && ms_begin(&at);
+        if (to_ms)
+        {
+            c.org[0] = ms_at.left;
+            c.org[1] = ms_at.top;
+            ms_new = 1;
+        }
+        else
+        {
+            ms_leave(at.left / scale, at.top / scale, (at.right - at.left) / scale, (at.bottom - at.top) / scale);
+            c.misc[3] = 1;
+            depths = 0; /* they have as many samples as the picture */
+        }
+    }
     set_consts(&c);
-    bind_target(vram_rtv, read_srv, NULL, vram_w, vram_h);
+    bind_batch(to_ms);
     ID3D11DeviceContext_IASetInputLayout(ctx, layout);
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vb, &stride, &offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -999,13 +1156,13 @@ static void flush(void)
         c.dep[1] = depth_at.top;
         c.dep[2] = 1;
         set_consts(&c);
-        bind_target(vram_rtv, read_srv, NULL, vram_w, vram_h);
+        bind_batch(to_ms);
         ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
         ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &depth_srv);
     }
     ID3D11DeviceContext_VSSetShader(ctx, vs_prim, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, ps_prim, NULL, 0);
-    draw_ranges(1);
+    draw_ranges(1, to_ms ? &ms_at : NULL);
     depths = nverts = nranges = 0;
 }
 
@@ -1045,34 +1202,65 @@ static int is_dirty(int x, int y, int w, int h)
     return 0;
 }
 
-/* Brings the copy primitives sample from up to date. */
-static void sync_read(void)
+/* Brings the copy primitives sample from up to date, there at least: a picture being
+ * drawn elsewhere is not averaged for it. */
+static void sync_read(int x, int y, int w, int h)
 {
+    int bx, by, end;
+
     flush();
-    copy_vram();
-    memset(dirty, 0, sizeof(dirty));
+    if (ms_meets(x, y, w, h))
+    {
+        ms_resolve();
+    }
+    for (by = 0; by <= (psx_vram_h - 1) >> 5; by++)
+    {
+        uint32_t left = 0; /* still in the picture */
+
+        for (bx = 0; bx < 32; bx = end)
+        {
+            D3D11_BOX box;
+
+            end = bx + 1;
+            if (!(dirty[by] >> bx & 1))
+            {
+                continue;
+            }
+            if (ms_new && ms_meets(bx * 32, by * 32, 32, 32))
+            {
+                left |= 1u << bx;
+                continue;
+            }
+            while (end < 32 && (dirty[by] >> end & 1) && !(ms_new && ms_meets(end * 32, by * 32, 32, 32)))
+            {
+                end++;
+            }
+            box.left = bx * 32 * scale;
+            box.right = end * 32 * scale;
+            box.top = by * 32 * scale;
+            box.bottom = (by * 32 + 32 < psx_vram_h ? by * 32 + 32 : psx_vram_h) * scale;
+            box.front = 0;
+            box.back = 1;
+            ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)read_tex, 0, box.left, box.top, 0,
+                                                      (ID3D11Resource *)vram_tex, 0, &box);
+        }
+        dirty[by] = left;
+    }
 }
 
-/* All of VRAM for a pass to read: itself, or its copy when it is multisampled. */
+/* All of VRAM for a pass to read. */
 static ID3D11ShaderResourceView *whole_vram(void)
 {
-    if (samples <= 1)
-    {
-        flush();
-        return vram_srv;
-    }
-    if (is_dirty(0, 0, 1024, psx_vram_h))
-    {
-        sync_read();
-    }
-    return read_srv;
+    flush();
+    ms_resolve();
+    return vram_srv;
 }
 
 /* Before a textured primitive using texels u0..u1, v0..v1 of its page. */
 static void need_texels(const GpuState *st, int u0, int u1, int v0, int v1)
 {
     int shift = st->tex_mode == 0 ? 2 : st->tex_mode == 1 ? 1 : 0;
-    int stale;
+    int x, w;
 
     if (u0 < 0 || u1 > 255 || st->tw_mask_x)
     {
@@ -1084,14 +1272,15 @@ static void need_texels(const GpuState *st, int u0, int u1, int v0, int v1)
         v0 = 0;
         v1 = 255;
     }
-    stale = is_dirty(st->tpage_x + (u0 >> shift), st->tpage_y + v0, (u1 >> shift) - (u0 >> shift) + 1, v1 - v0 + 1);
-    if (!stale && st->tex_mode < 2)
+    x = st->tpage_x + (u0 >> shift);
+    w = (u1 >> shift) - (u0 >> shift) + 1;
+    if (is_dirty(x, st->tpage_y + v0, w, v1 - v0 + 1))
     {
-        stale = is_dirty(st->clut_x, st->clut_y, st->tex_mode == 0 ? 16 : 256, 1);
+        sync_read(x, st->tpage_y + v0, w, v1 - v0 + 1);
     }
-    if (stale)
+    if (st->tex_mode < 2 && is_dirty(st->clut_x, st->clut_y, st->tex_mode == 0 ? 16 : 256, 1))
     {
-        sync_read();
+        sync_read(st->clut_x, st->clut_y, st->tex_mode == 0 ? 16 : 256, 1);
     }
 }
 
@@ -1139,12 +1328,16 @@ static void give_lock(void)
 static Vtx *alloc(const GpuState *st, int blend, int n)
 {
     D3D11_RECT sc = vram_rect(st->clip_x0, st->clip_y0, st->clip_x1 - st->clip_x0 + 1, st->clip_y1 - st->clip_y0 + 1);
+    int to_ms = for_ms(&sc);
     Range *r;
 
-    if (nverts + n > MAX_VERTS || nranges == MAX_RANGES)
+    if (nverts + n > MAX_VERTS || nranges == MAX_RANGES || (nverts > 0 && to_ms != batch_ms) ||
+        (to_ms && nverts > 0 && (ranges[0].scissor.top >= sc.bottom || ranges[0].scissor.bottom <= sc.top ||
+                                 ranges[0].scissor.left >= sc.right || ranges[0].scissor.right <= sc.left)))
     {
-        flush();
+        flush(); /* a batch is for one target, and one picture */
     }
+    batch_ms = to_ms;
     r = nranges > 0 ? &ranges[nranges - 1] : NULL;
     if (r == NULL || r->blend != blend || memcmp(&r->scissor, &sc, sizeof(sc)) != 0)
     {
@@ -1930,6 +2123,7 @@ void d3d_fill(int x, int y, int w, int h, uint16_t color)
 
     EnterCriticalSection(&lock);
     flush();
+    ms_leave(x, y, w, h);
     memset(&c, 0, sizeof(c));
     c.col[0] = (float)(color & 31) / 31.0f;
     c.col[1] = (float)((color >> 5) & 31) / 31.0f;
@@ -1972,6 +2166,7 @@ void d3d_load(int x, int y, int w, int h, const uint16_t *src)
 
     EnterCriticalSection(&lock);
     flush();
+    ms_leave(x, y, w, h);
     memset(&c, 0, sizeof(c));
     set_consts(&c);
     bind_target(vram_rtv, NULL, upload_srv, vram_w, vram_h);
@@ -2000,8 +2195,9 @@ void d3d_move(int sx, int sy, int dx, int dy, int w, int h)
     flush();
     if (is_dirty(sx, sy, w > 1024 ? 1024 : w, h > psx_vram_h ? psx_vram_h : h))
     {
-        sync_read();
+        sync_read(sx, sy, w, h);
     }
+    ms_leave(dx, dy, w, h);
     memset(&c, 0, sizeof(c));
     c.rect[0] = dx - sx;
     c.rect[1] = dy - sy;

@@ -132,7 +132,6 @@ static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the scr
 int psx_wide_w;
 int psx_vram_h = 512;
 int psx_vram_ymask = 511;
-int psx_opt_pillarbox = 1;
 volatile long psx_ticks;
 int psx_opt_dither = 1;
 int psx_opt_vsync = 1;
@@ -222,10 +221,6 @@ static void load_config(int argc, char **argv)
             if (strncmp(line, "scale=", 6) == 0)
             {
                 render_scale = atoi(line + 6);
-            }
-            if (strncmp(line, "pillarbox=", 10) == 0)
-            {
-                psx_opt_pillarbox = atoi(line + 10) != 0;
             }
             if (strncmp(line, "dither=", 7) == 0)
             {
@@ -364,14 +359,14 @@ static void middle_init(void)
 
 void psx_fit(int cw, int ch, int y, int *vx, int *vy, int *vw, int *vh)
 {
-    int aw = 4, ah = 3, fill = !psx_opt_pillarbox;
+    int aw = 4, ah = 3, fill = 0;
 
     if (psx_wide_w != 0 && y >= 512)
     {
         /* made for this window: fills it but for a rounding error */
         aw = 4 * psx_wide_w;
         ah = 3 * PSX_WIDE_BASE;
-        fill = fill || abs(cw * ah - ch * aw) <= ch * aw / 100;
+        fill = abs(cw * ah - ch * aw) <= ch * aw / 100;
     }
     *vw = cw;
     *vh = fill ? ch : cw * ah / aw;

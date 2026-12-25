@@ -3,7 +3,7 @@ project(blasto_pc C ASM_MASM)
 
 # What the launcher shows. A release on GitHub with another tag is an update to it
 # ("Beta 2" is the tag beta-2): change this for each one.
-set(PORT_VERSION "Beta 1")
+set(PORT_VERSION "Beta")
 
 # The port is 32-bit: the game code stores pointers in s32/u32 fields.
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)

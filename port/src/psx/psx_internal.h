@@ -143,7 +143,6 @@ extern int psx_vram_ymask; /* what a line number wraps at: 511, 1023 or 2047 */
 #define VRAM_MAX_H 2048
 
 /* blasto.ini video options (platform.c) */
-extern int psx_opt_pillarbox; /* pillarbox=: 1 keeps 4:3 with bars, 0 stretches to the window */
 extern int psx_opt_dither;    /* dither=: 0 turns off the PS1's dithering of shaded polygons */
 extern int psx_opt_bilinear;  /* scaling=: 1 (bilinear) smooths the picture as it is scaled to the window */
 extern int psx_opt_filter;    /* filter=: 1 (bilinear) smooths textures (hardware renderer) */

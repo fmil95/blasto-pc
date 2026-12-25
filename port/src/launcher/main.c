@@ -5,7 +5,8 @@
  * blasto.ini keys written here (the game reads them in platform.c):
  *   disc=PATH of the Blasto (USA) .cue or .bin, or of a folder with it: the disk
  *     folder next to the launcher at first (../psx/disc.c). Asked for when it is not found
- *   display=windowed | fullscreen | borderless | horplus: borderless, and the levels show
+ *   display=windowed | fullscreen | borderless | horplus: the picture keeps its shape, with
+ *           black at the sides of a wider screen. horplus is borderless, and the levels show
  *           more at the sides to fill a screen wider than 4:3
  *   resolution=WIDTHxHEIGHT@HZ
  *   renderer=software | hardware
@@ -15,7 +16,6 @@
  *     renderer)
  *   fps_limit=30 | 60: with 60, a picture between each two of the game's
  *   antialias=0 | 2 | 4 | 8: samples a pixel (hardware renderer)
- *   pillarbox=0 | 1: keep the picture's shape, with black at the sides
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
  *   skip_intros=0 | 1 | 2: start with the intros, at the main menu, or in a game
  *   episode=N: that game's episode, by the game's number; -1 for the beginning
@@ -48,7 +48,6 @@ enum
     ID_SCALING,
     ID_RENDERER,
     ID_SCALE,
-    ID_PILLARBOX,
     ID_DITHER,
     ID_VSYNC,
     ID_FILTER,
@@ -118,7 +117,7 @@ static char exe_dir[MAX_PATH];
 #define TITLE "Blasto"
 
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
-static HWND pillarbox_check, dither_check, vsync_check, stable_check;
+static HWND dither_check, vsync_check, stable_check;
 static HWND skip_box, episode_box;
 static HWND version_text, update_button, play_button;
 static int starting; /* the game was started and its window is not there yet */
@@ -247,7 +246,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
         {
             if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
-                strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
+                strncmp(line, "pillarbox=", 10) == 0 /* older versions' */ || strncmp(line, "dither=", 7) == 0 ||
                 strncmp(line, "vsync=", 6) == 0 ||
                 strncmp(line, "scaling=", 8) == 0 || strncmp(line, "filter=", 7) == 0 ||
                 strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0 ||
@@ -280,8 +279,8 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     {
         fprintf(f, "disc=%s\n", disc);
     }
-    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\npillarbox=%d\ndither=%d\nvsync=%d\n", display,
-            resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
+    fprintf(f, "display=%s\nresolution=%s\nrenderer=%s\nscale=%s\ndither=%d\nvsync=%d\n", display,
+            resolution, renderer, scale_key, checked(dither_check), checked(vsync_check));
     fprintf(f, "scaling=%s\nfilter=%s\nantialias=%s\nstable_geometry=%d\n", picked(scaling_box, scaling_keys), picked(filter_box, filter_keys),
             picked(antialias_box, antialias_keys), checked(stable_check));
     fprintf(f, "fps_limit=%s\n", picked(fps_box, fps_keys));
@@ -417,9 +416,7 @@ static void fill_controls(void)
     ini_get("stable_geometry", value, sizeof(value));
     SendMessageA(stable_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
 
-    /* these three on unless blasto.ini says 0 */
-    ini_get("pillarbox", value, sizeof(value));
-    SendMessageA(pillarbox_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
+    /* these two on unless blasto.ini says 0 */
     ini_get("dither", value, sizeof(value));
     SendMessageA(dither_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
     ini_get("vsync", value, sizeof(value));
@@ -697,9 +694,8 @@ static void create_controls(HWND hwnd)
     antialias_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_ANTIALIAS);
     y += row;
     stable_check = add(hwnd, "BUTTON", "Stable 3D", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 100, 20, ID_STABLE);
-    vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 140, y + 2, 90, 20, ID_VSYNC);
-    dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 256, y + 2, 100, 20, ID_DITHER);
-    pillarbox_check = add(hwnd, "BUTTON", "Pillarboxing", BS_AUTOCHECKBOX | WS_TABSTOP, 372, y + 2, 104, 20, ID_PILLARBOX);
+    vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 200, y + 2, 90, 20, ID_VSYNC);
+    dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 376, y + 2, 100, 20, ID_DITHER);
 
     add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 140, 0);
     add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
