@@ -6,6 +6,7 @@
 /* no windows.h: it clashes with the PsyQ names */
 #include "common.h"
 #include "psyq.h"
+#include "../../../decomp/src/blasto/blasto.h"
 #include "psxpc.h"
 #include "boot.h"
 #include "../../../decomp/src/engine/script.h"
@@ -31,6 +32,62 @@ Script *script;
 
 /* What NULLSAFE() reads instead of address 0 (blasto.h). */
 u8 pc_null_page[0x1000];
+
+/* ---- Hor+ (blasto.h) ---- */
+
+s32 pc_side; /* columns the screen has at each side of the PS1's 0x200 */
+u32 pc_prim_size = 0x24700 / 2;
+
+extern DRAWENV D_801FB3F8[2];
+extern DISPENV D_801FB4B0[2];
+
+/* Where frame i's primitives are built. The wide view draws about a third
+ * more of the level, which the PS1's buffers have no room for. */
+u8 *pc_prim_buffer(s32 i)
+{
+    static u32 wide[2][0x60000 / 4];
+
+    if (pc_side == 0)
+    {
+        return (u8 *)LOWRAM(0x80010100) + pc_prim_size * i;
+    }
+    pc_prim_size = sizeof(wide[0]);
+    return (u8 *)wide[i];
+}
+
+/* Where (0, 0) of frame i is in VRAM. */
+void pc_draw_offset(s32 i, s32 *x, s32 *y)
+{
+    int bx = 0, by = i << 8;
+
+    if (pc_side != 0)
+    {
+        psx_wide_buffer(i, &bx, &by);
+    }
+    *x = bx + pc_side;
+    *y = by;
+}
+
+/* The environments display.c set up, moved to the wide buffers: each frame is
+ * shown while the other is drawn. */
+void pc_wide_envs(void)
+{
+    s32 i;
+
+    if (pc_side == 0)
+    {
+        return;
+    }
+    for (i = 0; i < 2; i++)
+    {
+        int x, y;
+
+        psx_wide_buffer(i, &x, &y);
+        SetDefDrawEnv(&D_801FB3F8[i], x, y, 0x200 + pc_side * 2, 0xF0);
+        D_801FB3F8[i].ofs[0] = (short)(x + pc_side);
+        SetDefDispEnv(&D_801FB4B0[i ^ 1], x, y, 0x200 + pc_side * 2, 0xF0);
+    }
+}
 
 /* log_player=1 in blasto.ini: each game frame, every 32-bit word of the
  * player's objects and the controller block that changed since the frame
@@ -167,5 +224,6 @@ __declspec(dllexport) void overlay_entry(void)
     psx_set_boot_block(D_80010000);
     psx_set_low_ram(D_80010000 + 0x100);
     load_exe_refs();
+    pc_side = (psx_wide_width() - 0x200) / 2;
     func_80038E14(0, NULL);
 }

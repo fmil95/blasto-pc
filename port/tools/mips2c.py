@@ -27,6 +27,8 @@ the CPU does:
   `x_...` beside them with the vertex's exact position (exact.c), carried
   along where the vertex is loaded, stored, moved to or from the GTE, or
   shifted;
+- the screen's left and right edges, where polygons being split are left
+  out, move by pc_side (blasto.h) with Hor+;
 - ordering-table links made from a primitive's address (`and rd, prim,
   0xFFFFFF` stored into an OT entry) use psx_link, as libgpu does.
 
@@ -281,6 +283,12 @@ def emit_insn(ins, fname, nxt):
         return f"{{ {t} p_ = ({t})({c}){reg(a[0])} * ({c}){reg(a[1])}; lo = (u32)p_; hi = (u32)(p_ >> 32); }}"
     if op in STORES:
         return f"*({STORES[op]} *){mem(a[1])} = ({STORES[op]}){reg(a[0])};"
+    if op == "lui" and a == ["$v1", "(0x2000000 >> 16)"]:
+        # the right edge of the screen, for polygons all past it
+        return "v1 = (u32)(0x200 + pc_side) << 16;"
+    if op == "and" and getattr(ins, "all_left", False):
+        # v1 is the sign of x: the polygon is all past the left edge
+        return "v0 = (s16)s0 < -pc_side && (s16)s1 < -pc_side && (s16)s2 < -pc_side;"
     d = a[0].lstrip("$") if a else None
     if d == "zero":
         return ""  # writes to $zero are dropped
@@ -396,6 +404,13 @@ def translate(fname, body, out):
         for l in ins.labels:
             if int(l[1:], 16) != start + 4 * k:
                 raise SystemExit(f"gtedraw.s:{ins.line}: {l} is not at 0x{start + 4 * k:08X}")
+    # `ori v1, zero, 0x8000` and three `and`: whether x is negative in the
+    # three corners s0, s1 and s2, the left edge of the PS1's screen
+    for k, ins in enumerate(body):
+        if ins.op == "ori" and ins.args == ["$v1", "$zero", "0x8000"]:
+            want = [["$v0", "$s0", "$s1"], ["$v0", "$v0", "$s2"], ["$v0", "$v0", "$v1"]]
+            assert [(i.op, i.args) for i in body[k + 1:k + 4]] == [("and", w) for w in want], ins.line
+            body[k + 3].all_left = True
     returns = []  # where hand-set return addresses point
     for ins in body:
         if ins.op == "ori" and ins.args[0] == "$ra":
@@ -536,6 +551,7 @@ def main():
         "",
         "extern u8 D_80010000[];",
         "extern u8 pc_null_page[0x1000];",
+        "extern s32 pc_side;",
     ]
     for s in sorted(symbols - set(data)):
         out.append(f"extern u8 {s}[];")

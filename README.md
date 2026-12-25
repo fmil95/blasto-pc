@@ -112,7 +112,7 @@ card image, which PS1 emulators can also read.
 | Key | Values | Default |
 | --- | --- | --- |
 | `disc` | Path to the `.bin` or `.cue` | Required |
-| `display` | `windowed`, `fullscreen` or `borderless` | `windowed` |
+| `display` | `windowed`, `fullscreen`, `borderless`, or `horplus`: borderless with the Hor+ view (see below) | `windowed` |
 | `resolution` | `WIDTHxHEIGHT@HZ`, for example `1920x1080@60`: the window's size, or the monitor's mode in fullscreen and borderless | `960x720` |
 | `renderer` | `hardware` (Direct3D 11) or `software` | `hardware` |
 | `scale` | Internal resolution of the hardware renderer: `1` to `8` times the PS1's, or `0` to follow the screen | `4` |
@@ -136,6 +136,14 @@ stutters. Use `display=fullscreen` or `display=borderless` with a 60 Hz
 `resolution`, for example `1920x1080@60`, to switch the monitor to 60 Hz while
 you play. Fullscreen gives the desktop its own mode back whenever you switch
 away from the game; borderless keeps the game's mode until the game closes.
+
+On a screen wider than 4:3, `display=horplus` ("Hor+ (widescreen)" in the
+launcher) fills it without stretching the picture: the levels are drawn wider
+and show more at the sides, with the same height of view as on the PS1. It
+takes the shape of the monitor, up to about 2.6:1. The status displays and
+menus stay in the 4:3 middle, and the title menu, the movies and the map
+picture, which were made in 4:3, keep that shape. Add `horplus=1` to a
+different `display` to have the wide view there, for example in a window.
 
 The game writes problems and crashes to `blasto.log` next to `blasto.exe`.
 Include it when you report an issue.

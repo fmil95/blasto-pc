@@ -113,7 +113,8 @@ static char boot_exe[16] = "FRONTEND";
 static int start_episode = -1;
 
 /* Video settings (written by launcher.exe):
- *   display=windowed | fullscreen | borderless
+ *   display=windowed | fullscreen | borderless | horplus (borderless, and the
+ *           levels show more at the sides to fill a screen wider than 4:3)
  *   resolution=WIDTHxHEIGHT@HZ  window client size, or the monitor's mode in fullscreen
  *                               and borderless
  *   renderer=software | hardware */
@@ -126,8 +127,12 @@ enum
 static int display_mode = DISPLAY_WINDOWED;
 static int res_w = 960, res_h = 720, res_hz = 0;
 static int res_given; /* resolution= was in the settings */
+static int horplus;  /* display=horplus, or horplus=1 with any display= */
 static int render_hw = 1;    /* renderer=hardware (the default) or software */
 static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the screen */
+int psx_wide_w;
+int psx_vram_h = 512;
+int psx_vram_ymask = 511;
 int psx_opt_pillarbox = 1;
 int psx_opt_dither = 1;
 int psx_opt_vsync = 1;
@@ -189,10 +194,19 @@ static void load_config(int argc, char **argv)
                 {
                     display_mode = DISPLAY_BORDERLESS;
                 }
+                else if (_stricmp(line + 8, "horplus") == 0)
+                {
+                    display_mode = DISPLAY_BORDERLESS;
+                    horplus = 1;
+                }
                 else
                 {
                     display_mode = DISPLAY_WINDOWED;
                 }
+            }
+            if (strncmp(line, "horplus=", 8) == 0 && atoi(line + 8) != 0)
+            {
+                horplus = 1;
             }
             if (strncmp(line, "resolution=", 11) == 0)
             {
@@ -279,11 +293,94 @@ static void load_config(int argc, char **argv)
     }
 }
 
+/* ---- Hor+ -------------------------------------------------------------------- */
+
+/* The monitor a borderless window goes to: the one the cursor was on at start. */
+static RECT start_monitor(void)
+{
+    static POINT pt;
+    static int known;
+    MONITORINFO mi;
+
+    if (!known)
+    {
+        GetCursorPos(&pt);
+        known = 1;
+    }
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoA(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
+    return mi.rcMonitor;
+}
+
+/* The width of the levels' picture. A PS1 pixel is not square here: 512 of
+ * them fill 4:3. The height stays 240. */
+static void wide_init(void)
+{
+    int w = res_w, h = res_h;
+
+    if (!horplus)
+    {
+        return;
+    }
+    if (display_mode == DISPLAY_BORDERLESS && !res_given)
+    {
+        RECT rc = start_monitor();
+
+        w = rc.right - rc.left;
+        h = rc.bottom - rc.top;
+    }
+    w = (PSX_WIDE_BASE * 3 * w + 4 * h) / (8 * h) * 2;
+    if (w <= PSX_WIDE_BASE)
+    {
+        psx_log("hor+: the screen is not wider than 4:3\n");
+        return;
+    }
+    /* a primitive can be 1023 pixels wide at most: 2.6:1 */
+    psx_wide_w = w > 1000 ? 1000 : w;
+    psx_vram_h = 1008; /* 512 of the PS1's, then the two buffers */
+    psx_vram_ymask = 1023;
+    psx_log("hor+: a view of %dx240\n", psx_wide_w);
+}
+
+PSXAPI int psx_wide_width(void)
+{
+    return psx_wide_w != 0 ? psx_wide_w : PSX_WIDE_BASE;
+}
+
+PSXAPI void psx_wide_buffer(int i, int *x, int *y)
+{
+    *x = 0;
+    *y = 512 + i * 256;
+}
+
+void psx_fit(int cw, int ch, int y, int *vx, int *vy, int *vw, int *vh)
+{
+    int aw = 4, ah = 3, fill = !psx_opt_pillarbox;
+
+    if (psx_wide_w != 0 && y >= 512)
+    {
+        /* made for this window: fills it but for a rounding error */
+        aw = 4 * psx_wide_w;
+        ah = 3 * PSX_WIDE_BASE;
+        fill = fill || abs(cw * ah - ch * aw) <= ch * aw / 100;
+    }
+    *vw = cw;
+    *vh = fill ? ch : cw * ah / aw;
+    if (*vh > ch)
+    {
+        *vh = ch;
+        *vw = ch * aw / ah;
+    }
+    *vx = (cw - *vw) / 2;
+    *vy = (ch - *vh) / 2;
+}
+
 /* ---- window (hardware thread) ---------------------------------------------- */
 
 static BITMAPINFO frame_info;
-static uint32_t frame_pixels[640 * 512];
+static uint32_t frame_pixels[1024 * 512];
 static int frame_w = 320, frame_h = 240;
+static int frame_y; /* where in VRAM it was */
 
 static void paint(HDC dc)
 {
@@ -293,16 +390,7 @@ static void paint(HDC dc)
     GetClientRect(window, &rc);
     cw = rc.right;
     ch = rc.bottom;
-    /* 4:3, centred, unless pillarbox=0 */
-    w = cw;
-    h = psx_opt_pillarbox ? cw * 3 / 4 : ch;
-    if (h > ch)
-    {
-        h = ch;
-        w = ch * 4 / 3;
-    }
-    x = (cw - w) / 2;
-    y = (ch - h) / 2;
+    psx_fit(cw, ch, frame_y, &x, &y, &w, &h);
     PatBlt(dc, 0, 0, cw, y, BLACKNESS);
     PatBlt(dc, 0, y + h, cw, ch - y - h, BLACKNESS);
     PatBlt(dc, 0, y, x, h, BLACKNESS);
@@ -552,8 +640,6 @@ static void create_window(void)
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     DWORD ex = 0;
 
-    /* sizes are in real pixels: the resolution chosen is the one shown */
-    SetProcessDPIAware();
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleA(NULL);
@@ -578,11 +664,9 @@ static void create_window(void)
         /* The whole monitor (the one the cursor is on), at the desktop's mode, or in the chosen one
            on the main monitor. Unlike fullscreen, the mode stays while the game is in the
            background, so switching away is quick. */
-        MONITORINFO mi;
-        POINT pt;
         DEVMODEA cur;
 
-        GetCursorPos(&pt);
+        rc = start_monitor();
         memset(&cur, 0, sizeof(cur));
         cur.dmSize = sizeof(cur);
         if (res_given && EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &cur) &&
@@ -591,17 +675,14 @@ static void create_window(void)
         {
             if (set_fullscreen_mode())
             {
-                pt.x = pt.y = 0;
+                SetRect(&rc, 0, 0, res_w, res_h);
             }
             else
             {
                 psx_log("display: %dx%d@%d is not available; using the desktop's mode\n", res_w, res_h, res_hz);
             }
         }
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoA(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
         style = WS_POPUP;
-        rc = mi.rcMonitor;
         x = rc.left;
         y = rc.top;
     }
@@ -664,21 +745,21 @@ static void dump_frame_named(const char *prefix)
     /* BLASTO_VRAM=1: the whole of VRAM as well, as vram_NNNNNN.bmp */
     if (getenv("BLASTO_VRAM") != NULL)
     {
-        static uint32_t vram_pixels[1024 * 512];
+        static uint32_t vram_pixels[1024 * VRAM_MAX_H];
 
-        render_scanout(vram_pixels, 1024, 0, 0, 1024, 512, 0);
+        render_scanout(vram_pixels, 1024, 0, 0, 1024, psx_vram_h, 0);
         snprintf(path, sizeof(path), "%sdump\\vram_%06u.bmp", base_dir, (unsigned)psx_vblank_count);
         f = fopen(path, "wb");
         if (f == NULL)
         {
             return;
         }
-        fh.bfSize = fh.bfOffBits + 1024 * 512 * 4;
+        fh.bfSize = fh.bfOffBits + 1024 * psx_vram_h * 4;
         ih.biWidth = 1024;
-        ih.biHeight = -512;
+        ih.biHeight = -psx_vram_h;
         fwrite(&fh, sizeof(fh), 1, f);
         fwrite(&ih, sizeof(ih), 1, f);
-        fwrite(vram_pixels, 4, 1024 * 512, f);
+        fwrite(vram_pixels, 4, 1024 * psx_vram_h, f);
         fclose(f);
     }
 }
@@ -693,7 +774,7 @@ static void save_slow_frame(void)
 {
     int w, h;
 
-    if (psx_gpu_scanout(frame_pixels, &w, &h))
+    if (psx_gpu_scanout(frame_pixels, &frame_y, &w, &h))
     {
         frame_w = w;
         frame_h = h;
@@ -712,7 +793,7 @@ static void present(void)
         int on = psx_gpu_display(&x, &y, &w, &h, &rgb24);
 
         render_present(window, on, x, y, w, h, rgb24);
-        if (dump_frames > 0 && psx_vblank_count % dump_frames == 0 && psx_gpu_scanout(frame_pixels, &w, &h))
+        if (dump_frames > 0 && psx_vblank_count % dump_frames == 0 && psx_gpu_scanout(frame_pixels, &frame_y, &w, &h))
         {
             frame_w = w;
             frame_h = h;
@@ -720,7 +801,7 @@ static void present(void)
         }
         return;
     }
-    if (psx_gpu_scanout(frame_pixels, &w, &h))
+    if (psx_gpu_scanout(frame_pixels, &frame_y, &w, &h))
     {
         frame_w = w;
         frame_h = h;
@@ -1277,7 +1358,9 @@ PSXAPI int psx_main(int argc, char **argv)
     void (*entry)(void);
     size_t i;
 
+    SetProcessDPIAware(); /* sizes are in real pixels: the resolution chosen is the one shown */
     load_config(argc, argv);
+    wide_init();
     if (render_scale <= 0)
     {
         /* VRAM drawn at about the height it is shown at */

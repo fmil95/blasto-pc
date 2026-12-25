@@ -45,6 +45,11 @@ PSXAPI int psx_setting(const char *key, int fallback);
  * game starts at the beginning. -1 too if there is none. */
 PSXAPI int psx_take_start_episode(void);
 
+/* Hor+ (platform.c): how wide the levels' picture is, 512 without it, and
+ * where in VRAM (below the PS1's 512 lines) its buffer i, 0 or 1, is. */
+PSXAPI int psx_wide_width(void);
+PSXAPI void psx_wide_buffer(int i, int *x, int *y);
+
 /* Stable geometry (exact.c): the exact position and depth of a projected
  * vertex, kept beside its packed 16-bit x, y (`word`). */
 typedef struct PsxExact
