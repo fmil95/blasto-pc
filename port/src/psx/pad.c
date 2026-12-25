@@ -1,6 +1,6 @@
 /*
  * pad.c: controllers. The BIOS filled the buffers given to InitPAD at each
- * vertical blank; here keyboard and XInput state is written there in the
+ * vertical blank; here keyboard, mouse and XInput state is written there in the
  * same format (status, id, active-low button bits).
  */
 #define WIN32_LEAN_AND_MEAN
@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "binds.h"
 #include "psx_internal.h"
 
 /* PS1 button bits, as read from buffer bytes 2-3 (active low). */
@@ -35,91 +36,119 @@ enum
 static u_char *pad_buf[2];
 static long pad_len[2];
 static int pad_started;
-static volatile unsigned keys;
 
-static const struct
+/* ---- keys, mouse buttons and controller buttons -------------------------------- */
+
+/* Every input has a number: keys and the mouse as in binds.h, then the
+ * controller's. binds.c reads what they do from blasto.ini. */
+#define JOY_INPUT(i) (KEY_INPUTS + (i))
+#define INPUTS       JOY_INPUT(JOY_INPUTS)
+#define QUICK_BLANKS 5 /* a quick click lasts long enough for the game to see it */
+
+static Binds binds;
+static volatile LONG held[INPUTS];
+static volatile LONG quick[INPUTS]; /* blanks it still counts as held */
+
+static const unsigned button_bits[ACTIONS] = {
+    PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_SQUARE, PAD_CROSS, PAD_CIRCLE,
+    PAD_TRIANGLE, PAD_L1, PAD_R1, PAD_L2, PAD_R2, PAD_START, PAD_SELECT};
+
+static void load_binds(void)
 {
-    int vk;
-    unsigned bit;
-} keymap[] = {
-    /* platform.c passes left and right Shift/Ctrl apart, and the mouse
-     * buttons as VK_LBUTTON, VK_MBUTTON and VK_RBUTTON */
-    {'W', PAD_UP},            {VK_UP, PAD_UP},     /* move */
-    {'S', PAD_DOWN},          {VK_DOWN, PAD_DOWN},
-    {'A', PAD_LEFT},          {VK_LEFT, PAD_LEFT},
-    {'D', PAD_RIGHT},         {VK_RIGHT, PAD_RIGHT},
-    {VK_RETURN, PAD_START},   {'M', PAD_SELECT},  /* map */
-    {VK_ESCAPE, PAD_TRIANGLE}, {'E', PAD_TRIANGLE}, /* use: red switches; back in menus */
-    {VK_SPACE, PAD_CROSS},    /* jump */
-    {VK_LCONTROL, PAD_R1},    /* walk */
-    {VK_LSHIFT, PAD_L2},      /* strafe left */
-    {VK_RSHIFT, PAD_R2},      /* strafe right */
-    {VK_LBUTTON, PAD_SQUARE},                     /* shoot */
-    {VK_MBUTTON, PAD_CIRCLE}, {'X', PAD_CIRCLE},  /* special weapon */
-    {VK_RBUTTON, PAD_L1},     {'Q', PAD_L1},      /* aim */
-};
+    static int loaded;
+
+    if (!loaded)
+    {
+        loaded = 1;
+        binds_load(&binds, psx_ini_path());
+    }
+}
 
 /* Lets go of every key, when the window loses the keyboard. */
 void psx_pad_release(void)
 {
-    keys = 0;
-}
-
-void psx_pad_key(int vk, int down)
-{
     int i;
 
-    for (i = 0; i < (int)(sizeof(keymap) / sizeof(keymap[0])); i++)
+    for (i = 0; i < KEY_INPUTS; i++)
     {
-        if (keymap[i].vk == vk)
+        held[i] = 0;
+    }
+}
+
+/* platform.c passes left and right Shift and Ctrl apart */
+void psx_pad_key(int vk, int down)
+{
+    if (vk > 0 && vk < 256)
+    {
+        held[vk] = down != 0;
+    }
+}
+
+/* button: Windows' code for it, VK_LBUTTON and so on */
+void psx_pad_mouse(int button, int down)
+{
+    held[button] = down != 0;
+    if (down)
+    {
+        quick[button] = QUICK_BLANKS;
+    }
+}
+
+/* notches: away from the player is positive */
+void psx_pad_wheel(int notches)
+{
+    quick[notches > 0 ? KEY_WHEEL_UP : KEY_WHEEL_DOWN] = QUICK_BLANKS;
+}
+
+/* What the player's controller does since the last blank. */
+static void read_controller(void)
+{
+    static int absent; /* asking for a missing controller is slow: not at every blank */
+    XINPUT_STATE s;
+    unsigned now = 0;
+    int i;
+
+    if (binds.controller == 0 || (absent > 0 && --absent > 0))
+    {
+        return;
+    }
+    if (XInputGetState(binds.controller - 1, &s) == ERROR_SUCCESS)
+    {
+        now = binds_joystick(&s);
+    }
+    else
+    {
+        absent = 120;
+    }
+    for (i = 1; i < JOY_INPUTS; i++)
+    {
+        held[JOY_INPUT(i)] = now >> i & 1;
+    }
+}
+
+/* The PS1 buttons that the player's inputs are. Escape is always Triangle too, the way back in menus. */
+static unsigned bound_buttons(void)
+{
+    unsigned bits = held[VK_ESCAPE] ? PAD_TRIANGLE : 0;
+    int d, a, s;
+
+    for (d = 0; d < 2; d++)
+    {
+        for (a = 0; a < ACTIONS; a++)
         {
-            if (down)
+            for (s = 0; s < SLOTS; s++)
             {
-                keys |= keymap[i].bit;
-            }
-            else
-            {
-                keys &= ~keymap[i].bit;
+                int in = binds.in[d][a][s];
+
+                if (in != 0)
+                {
+                    in = d == DEV_JOY ? JOY_INPUT(in) : in;
+                    bits |= held[in] || quick[in] > 0 ? button_bits[a] : 0;
+                }
             }
         }
     }
-}
-
-static unsigned xinput_buttons(int index, int *connected)
-{
-    XINPUT_STATE s;
-    unsigned b = 0;
-    WORD w;
-
-    *connected = 0;
-    if (XInputGetState(index, &s) != ERROR_SUCCESS)
-    {
-        return 0;
-    }
-    *connected = 1;
-    w = s.Gamepad.wButtons;
-    if (w & XINPUT_GAMEPAD_DPAD_UP) b |= PAD_UP;
-    if (w & XINPUT_GAMEPAD_DPAD_DOWN) b |= PAD_DOWN;
-    if (w & XINPUT_GAMEPAD_DPAD_LEFT) b |= PAD_LEFT;
-    if (w & XINPUT_GAMEPAD_DPAD_RIGHT) b |= PAD_RIGHT;
-    if (w & XINPUT_GAMEPAD_START) b |= PAD_START;
-    if (w & XINPUT_GAMEPAD_BACK) b |= PAD_SELECT;
-    if (w & XINPUT_GAMEPAD_LEFT_THUMB) b |= PAD_L3;
-    if (w & XINPUT_GAMEPAD_RIGHT_THUMB) b |= PAD_R3;
-    if (w & XINPUT_GAMEPAD_LEFT_SHOULDER) b |= PAD_L1;
-    if (w & XINPUT_GAMEPAD_RIGHT_SHOULDER) b |= PAD_R1;
-    if (w & XINPUT_GAMEPAD_A) b |= PAD_CROSS;
-    if (w & XINPUT_GAMEPAD_B) b |= PAD_CIRCLE;
-    if (w & XINPUT_GAMEPAD_X) b |= PAD_SQUARE;
-    if (w & XINPUT_GAMEPAD_Y) b |= PAD_TRIANGLE;
-    if (s.Gamepad.bLeftTrigger > 64) b |= PAD_L2;
-    if (s.Gamepad.bRightTrigger > 64) b |= PAD_R2;
-    /* left stick as the d-pad while the port reports a digital pad */
-    if (s.Gamepad.sThumbLY > 16000) b |= PAD_UP;
-    if (s.Gamepad.sThumbLY < -16000) b |= PAD_DOWN;
-    if (s.Gamepad.sThumbLX < -16000) b |= PAD_LEFT;
-    if (s.Gamepad.sThumbLX > 16000) b |= PAD_RIGHT;
-    return b;
+    return bits;
 }
 
 /* Scripted input for testing: BLASTO_INPUT="900+10=START,1500+5=CROSS"
@@ -181,45 +210,43 @@ static unsigned scripted_buttons(void)
     return bits;
 }
 
-/* Hardware thread, each vertical blank. */
+/* Hardware thread, each vertical blank. The game is for one player: pad 2 is
+ * never there. */
 void psx_pad_vblank(void)
 {
-    int port;
+    u_char *b = pad_buf[0];
+    unsigned bits;
+    int i;
 
     if (!pad_started)
     {
         return;
     }
-    for (port = 0; port < 2; port++)
+    read_controller();
+    bits = bound_buttons() | scripted_buttons();
+    if (b != NULL && pad_len[0] >= 4)
     {
-        u_char *b = pad_buf[port];
-        unsigned bits = 0;
-        int connected = 0;
-
-        if (b == NULL || pad_len[port] < 4)
-        {
-            continue;
-        }
-        bits = xinput_buttons(port, &connected);
-        if (port == 0)
-        {
-            bits |= keys | scripted_buttons();
-            connected = 1;
-        }
-        if (!connected)
-        {
-            b[0] = 0xFF;
-            continue;
-        }
         b[0] = 0x00;
         b[1] = 0x41; /* digital pad, one halfword of data */
         b[2] = (u_char)~bits;
         b[3] = (u_char)(~bits >> 8);
     }
+    if (pad_buf[1] != NULL && pad_len[1] >= 4)
+    {
+        pad_buf[1][0] = 0xFF;
+    }
+    for (i = 0; i < INPUTS; i++)
+    {
+        if (quick[i] > 0)
+        {
+            quick[i]--;
+        }
+    }
 }
 
 PSXAPI long InitPAD(char *bufA, long lenA, char *bufB, long lenB)
 {
+    load_binds();
     pad_buf[0] = (u_char *)bufA;
     pad_len[0] = lenA;
     pad_buf[1] = (u_char *)bufB;

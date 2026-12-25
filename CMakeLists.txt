@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(blasto_pc C ASM_MASM)
 
+# What the launcher shows. A release on GitHub with another tag is an update to it
+# ("Beta 2" is the tag beta-2): change this for each one.
+set(PORT_VERSION "Beta 1")
+
 # The port is 32-bit: the game code stores pointers in s32/u32 fields.
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Configure a 32-bit build: cmake -A Win32 (Visual Studio) or an x86 toolchain")
@@ -38,6 +42,10 @@ add_library(psx SHARED
     ${PORT}/src/psx/cd.c
     ${PORT}/src/psx/mdec.c
     ${PORT}/src/psx/pad.c
+    ${PORT}/src/psx/binds.c
+    ${PORT}/src/psx/disc.c
+    ${PORT}/src/psx/nullread.c
+    ${PORT}/src/psx/tween.c
     ${PORT}/src/psx/libsnd.c
     ${PORT}/src/psx/spu.c
     ${PORT}/src/psx/audio_out.c
@@ -118,7 +126,18 @@ set_target_properties(psx frontend blasto blasto_host PROPERTIES RUNTIME_OUTPUT_
 add_dependencies(blasto_host frontend blasto)
 
 # ---- launcher.exe: video settings, then blasto.exe ---------------------------
-add_executable(launcher WIN32 ${PORT}/src/launcher/main.c)
-target_link_libraries(launcher PRIVATE user32 gdi32 comctl32)
+add_executable(launcher WIN32 ${PORT}/src/launcher/main.c ${PORT}/src/launcher/controls.c
+    ${PORT}/src/launcher/update.c ${PORT}/src/psx/binds.c ${PORT}/src/psx/disc.c)
+target_link_libraries(launcher PRIVATE comctl32 comdlg32 gdi32 shell32 user32 winhttp xinput)
+target_compile_definitions(launcher PRIVATE _CRT_SECURE_NO_WARNINGS PORT_VERSION="${PORT_VERSION}"
+    PORT_BUILD="$<CONFIG>")
 set_target_properties(launcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# where the player puts the disc image (disc.c)
+add_custom_command(TARGET launcher POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:launcher>/disk)
 add_dependencies(launcher blasto_host)
+
+# the .pdb is looked for next to the program, not where it was built
+foreach(program psx frontend blasto blasto_host launcher)
+    target_link_options(${program} PRIVATE /PDBALTPATH:${program}.pdb)
+endforeach()

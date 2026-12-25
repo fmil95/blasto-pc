@@ -13,8 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "disc.h"
 #include "psx_internal.h"
-#include "psxpc.h"
 #include "psxpc.h"
 
 /* ---- memory the PS1 had at fixed addresses -------------------------------- */
@@ -103,7 +103,6 @@ static void trim(char *s)
     }
 }
 
-/* Disc image: first command-line argument, else "disc=" in blasto.ini. */
 static int dump_frames; /* dump=N: save the screen every N vertical blanks */
 /* boot=BLASTO (or BLASTO_BOOT=BLASTO): start in that executable instead of
  * FRONTEND, as if the front end's new game had chosen it. skip_intros=2 (the
@@ -134,6 +133,7 @@ int psx_wide_w;
 int psx_vram_h = 512;
 int psx_vram_ymask = 511;
 int psx_opt_pillarbox = 1;
+volatile long psx_ticks;
 int psx_opt_dither = 1;
 int psx_opt_vsync = 1;
 int psx_opt_bilinear = 0;
@@ -142,9 +142,11 @@ int psx_opt_antialias = 0;
 static double mouse_speed = 1.0; /* mouse_sensitivity= */
 static int mouse_invert;         /* mouse_invert=1: pushing the mouse forward looks down */
 
+/* The disc image is the first command-line argument, else disc= in blasto.ini, else what is in the disk folder. */
 static void load_config(int argc, char **argv)
 {
     char path[MAX_PATH];
+    char disc[MAX_PATH] = "";
     char line[1024];
     FILE *f;
     char *p;
@@ -161,8 +163,7 @@ static void load_config(int argc, char **argv)
 
     if (argc > 1)
     {
-        strncpy(disc_path, argv[1], sizeof(disc_path) - 1);
-        trim(disc_path);
+        snprintf(disc, sizeof(disc), "%s", argv[1]);
     }
     snprintf(path, sizeof(path), "%sblasto.ini", base_dir);
     f = fopen(path, "r");
@@ -171,14 +172,9 @@ static void load_config(int argc, char **argv)
         while (fgets(line, sizeof(line), f) != NULL)
         {
             trim(line);
-            if (disc_path[0] == 0 && strncmp(line, "disc=", 5) == 0)
+            if (disc[0] == 0 && strncmp(line, "disc=", 5) == 0)
             {
-                p = line + 5;
-                while (*p == ' ' || *p == '"')
-                {
-                    p++;
-                }
-                strncpy(disc_path, p, sizeof(disc_path) - 1);
+                snprintf(disc, sizeof(disc), "%s", line + 5);
             }
             if (strncmp(line, "dump=", 5) == 0)
             {
@@ -254,7 +250,11 @@ static void load_config(int argc, char **argv)
             }
             if (strncmp(line, "stable_geometry=", 16) == 0)
             {
-                psx_exact_on = atoi(line + 16) != 0;
+                psx_exact_draw = atoi(line + 16) != 0;
+            }
+            if (strncmp(line, "fps_limit=", 10) == 0)
+            {
+                psx_fps60 = atoi(line + 10) >= 60;
             }
             if (strncmp(line, "mouse_invert=", 13) == 0)
             {
@@ -285,11 +285,10 @@ static void load_config(int argc, char **argv)
     {
         strncpy(boot_exe, p, sizeof(boot_exe) - 1);
     }
-    if (disc_path[0] == 0)
+    disc_make_folder(base_dir);
+    if (!disc_find(base_dir, disc, disc_path, sizeof(disc_path)))
     {
-        psx_fatal("No disc image.\n\nPass the path of your Blasto (USA) .bin or .cue on the command line, "
-                  "or put a line\n\n    disc=C:\\path\\to\\Blasto (USA).bin\n\nin %sblasto.ini.",
-                  base_dir);
+        psx_fatal("%s", DISC_MISSING);
     }
 }
 
@@ -351,6 +350,16 @@ PSXAPI void psx_wide_buffer(int i, int *x, int *y)
 {
     *x = 0;
     *y = 512 + i * 256;
+}
+
+/* Room for the pictures between the game's (tween.c), below its own. */
+static void middle_init(void)
+{
+    if (psx_fps60)
+    {
+        psx_vram_h = PSX_MIDDLE_Y + 240;
+        psx_vram_ymask = PSX_MIDDLE_Y * 2 - 1;
+    }
 }
 
 void psx_fit(int cw, int ch, int y, int *vx, int *vy, int *vw, int *vh)
@@ -430,6 +439,14 @@ PSXAPI int psx_take_start_episode(void)
     return episode;
 }
 
+const char *psx_ini_path(void)
+{
+    static char path[MAX_PATH];
+
+    snprintf(path, sizeof(path), "%sblasto.ini", base_dir);
+    return path;
+}
+
 PSXAPI int psx_setting(const char *key, int fallback)
 {
     char path[MAX_PATH];
@@ -459,7 +476,7 @@ PSXAPI int psx_setting(const char *key, int fallback)
 
 static volatile LONG mouse_dx, mouse_dy; /* raw counts since the last take */
 static double mouse_last_take;
-static int aim_held;                     /* the right button: cursor hidden and kept in */
+static int aim_held;                     /* the game is aiming: cursor hidden and kept in */
 
 PSXAPI void psx_mouse_aim(int *yaw, int *pitch)
 {
@@ -486,6 +503,12 @@ PSXAPI void psx_mouse_aim(int *yaw, int *pitch)
     /* the game turns by up to 0x38 a frame from the pad; keep a flick sane */
     *yaw = y < -0x100 ? -0x100 : y > 0x100 ? 0x100 : y;
     *pitch = p < -0x100 ? -0x100 : p > 0x100 ? 0x100 : p;
+}
+
+/* Is the game aiming, by whatever key does that? It asks at each of its frames. */
+static int aiming(void)
+{
+    return mouse_last_take != 0 && psx_time() - mouse_last_take < 0.1 && GetForegroundWindow() == window;
 }
 
 static void mouse_input(HRAWINPUT h)
@@ -542,25 +565,84 @@ static void pad_key(WPARAM vk, LPARAM lp, int down)
     psx_pad_key((int)vk, down);
 }
 
+static void pad_mouse(HWND hwnd, int button, int down, WPARAM held)
+{
+    if (down)
+    {
+        SetCapture(hwnd); /* to hear of its release outside the window too */
+    }
+    psx_pad_mouse(button, down);
+    if (!(held & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)))
+    {
+        ReleaseCapture();
+    }
+}
+
+/* Fullscreen covers everything, so once another window has been switched to it
+ * must go: the desktop gets its mode back and the game is minimised. Not while
+ * the switch is going on: minimising then is undone, or picks another window.
+ * A timer waits for the end of it. */
+#define LEAVE_TIMER 1
+
+static void leave_fullscreen(HWND hwnd)
+{
+    HWND front = GetForegroundWindow();
+    char name[64] = "";
+
+    if (front == hwnd)
+    {
+        KillTimer(hwnd, LEAVE_TIMER); /* it came back */
+        return;
+    }
+    if (front != NULL)
+    {
+        GetClassNameA(front, name, sizeof(name));
+    }
+    /* Alt+Tab's list, in Windows 11 and 10, and what is in front for a moment between windows */
+    if (front == NULL || strcmp(name, "XamlExplorerHostIslandWindow") == 0 || strcmp(name, "MultitaskingViewFrame") == 0 ||
+        strcmp(name, "TaskSwitcherWnd") == 0 || strcmp(name, "ForegroundStaging") == 0)
+    {
+        return;
+    }
+    KillTimer(hwnd, LEAVE_TIMER);
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    if (display_changed)
+    {
+        ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+        display_changed = 0;
+    }
+}
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
         case WM_ACTIVATEAPP:
-            /* give the desktop its mode back while the game is in the background */
             if (display_mode == DISPLAY_FULLSCREEN)
             {
                 if (wp)
                 {
-                    set_fullscreen_mode();
-                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, res_w, res_h, SWP_SHOWWINDOW);
+                    KillTimer(hwnd, LEAVE_TIMER);
+                    if (!display_changed)
+                    {
+                        set_fullscreen_mode();
+                    }
+                    if (IsIconic(hwnd))
+                    {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetWindowPos(hwnd, HWND_TOP, 0, 0, res_w, res_h, SWP_SHOWWINDOW);
                 }
                 else
                 {
-                    ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
-                    display_changed = 0;
-                    ShowWindow(hwnd, SW_MINIMIZE);
+                    SetTimer(hwnd, LEAVE_TIMER, 50, NULL);
                 }
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == LEAVE_TIMER)
+            {
+                leave_fullscreen(hwnd);
             }
             return 0;
         case WM_INPUT:
@@ -588,29 +670,51 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SYSKEYUP:
             pad_key(wp, lp, 0);
             return 0;
+        case WM_MOUSEACTIVATE:
+            /* the click that brings the game to the front does not shoot */
+            if (LOWORD(lp) == HTCLIENT)
+            {
+                return MA_ACTIVATEANDEAT;
+            }
+            break;
         case WM_LBUTTONDOWN:
-        case WM_MBUTTONDOWN:
-        case WM_RBUTTONDOWN:
-            SetCapture(hwnd); /* the release comes here even off the window */
-            if (msg == WM_RBUTTONDOWN)
-            {
-                set_aim_held(hwnd, 1);
-            }
-            psx_pad_key(msg == WM_LBUTTONDOWN ? VK_LBUTTON : msg == WM_MBUTTONDOWN ? VK_MBUTTON : VK_RBUTTON, 1);
-            return 0;
         case WM_LBUTTONUP:
-        case WM_MBUTTONUP:
+            pad_mouse(hwnd, VK_LBUTTON, msg == WM_LBUTTONDOWN, wp);
+            return 0;
+        case WM_RBUTTONDOWN:
         case WM_RBUTTONUP:
-            psx_pad_key(msg == WM_LBUTTONUP ? VK_LBUTTON : msg == WM_MBUTTONUP ? VK_MBUTTON : VK_RBUTTON, 0);
-            if (msg == WM_RBUTTONUP)
+            pad_mouse(hwnd, VK_RBUTTON, msg == WM_RBUTTONDOWN, wp);
+            return 0;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+            pad_mouse(hwnd, VK_MBUTTON, msg == WM_MBUTTONDOWN, wp);
+            return 0;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+            pad_mouse(hwnd, HIWORD(wp) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2, msg == WM_XBUTTONDOWN, LOWORD(wp));
+            return TRUE;
+        case WM_CAPTURECHANGED:
+            if ((HWND)lp != hwnd)
             {
-                set_aim_held(hwnd, 0);
-            }
-            if ((wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0)
-            {
-                ReleaseCapture();
+                psx_pad_mouse(VK_LBUTTON, 0);
+                psx_pad_mouse(VK_RBUTTON, 0);
+                psx_pad_mouse(VK_MBUTTON, 0);
+                psx_pad_mouse(VK_XBUTTON1, 0);
+                psx_pad_mouse(VK_XBUTTON2, 0);
             }
             return 0;
+        case WM_MOUSEWHEEL:
+        {
+            static int turned; /* fine wheels send parts of a notch */
+
+            turned += (short)HIWORD(wp);
+            if (turned / WHEEL_DELTA != 0)
+            {
+                psx_pad_wheel(turned / WHEEL_DELTA);
+                turned %= WHEEL_DELTA;
+            }
+            return 0;
+        }
         case WM_KILLFOCUS:
             psx_pad_release();
             set_aim_held(hwnd, 0);
@@ -638,7 +742,6 @@ static void create_window(void)
     RECT rc = {0, 0, res_w, res_h};
     DWORD style = WS_OVERLAPPEDWINDOW;
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
-    DWORD ex = 0;
 
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wndproc;
@@ -655,7 +758,7 @@ static void create_window(void)
     if (display_mode == DISPLAY_FULLSCREEN)
     {
         style = WS_POPUP;
-        ex = WS_EX_TOPMOST;
+        /* not WS_EX_TOPMOST: it would stay over the windows switched to */
         x = y = 0;
         SetRect(&rc, 0, 0, res_w, res_h);
     }
@@ -690,7 +793,7 @@ static void create_window(void)
     {
         AdjustWindowRect(&rc, style, FALSE);
     }
-    window = CreateWindowExA(ex, "BlastoPC", "Blasto", style, x, y, rc.right - rc.left, rc.bottom - rc.top, NULL,
+    window = CreateWindowExA(0, "BlastoPC", "Blasto", style, x, y, rc.right - rc.left, rc.bottom - rc.top, NULL,
                              NULL, wc.hInstance, NULL);
     {
         /* raw mouse movement for aiming: counts, not cursor positions */
@@ -1000,8 +1103,10 @@ static DWORD WINAPI hw_thread(LPVOID unused)
                     next_vblank = now + FRAME_TIME; /* fell far behind */
                 }
             }
+            set_aim_held(window, aiming());
             last_tick = now;
             InterlockedExchange(&disp_switched, 0);
+            InterlockedIncrement(&psx_ticks);
             InterlockedExchange(&vblank_due, 1);
             present_due = 1;
             present_at = now + PRESENT_WAIT;
@@ -1014,6 +1119,10 @@ static DWORD WINAPI hw_thread(LPVOID unused)
          * for: show the new frame then, as the PS1 starts showing it within
          * that blank, instead of a whole frame later; never while the game
          * is still drawing a frame it switched to. */
+        if (present_due && psx_gpu_show_middle())
+        {
+            InterlockedExchange(&disp_switched, 1);
+        }
         if (present_due && (disp_switched || psx_time() >= present_at) && !psx_gpu_switch_drawing())
         {
             present_due = 0;
@@ -1048,8 +1157,13 @@ void psx_park_until(int (*cond)(void *), void *arg)
         return; /* done, or inside an interrupt (which must not wait) */
     }
     LeaveCriticalSection(&cpu);
-    while (!cond(arg))
+    for (;;)
     {
+        ResetEvent(irq_done); /* before the look: what comes after it ends the wait */
+        if (cond(arg))
+        {
+            break;
+        }
         SetEvent(hw_wake);
         WaitForSingleObject(irq_done, 1);
     }
@@ -1086,6 +1200,13 @@ static void set_overlay_range(HMODULE module)
 
 static jmp_buf exec_jump;
 static char exec_name[16];
+static char overlay_name[16]; /* the running one's */
+
+const char *psx_overlay_name(void)
+{
+    return overlay_name;
+}
+
 static void *boot_block; /* the running overlay's copy of psx_boot_params */
 
 void psx_set_boot_block(void *block)
@@ -1361,13 +1482,15 @@ PSXAPI int psx_main(int argc, char **argv)
     SetProcessDPIAware(); /* sizes are in real pixels: the resolution chosen is the one shown */
     load_config(argc, argv);
     wide_init();
+    middle_init();
     if (render_scale <= 0)
     {
         /* VRAM drawn at about the height it is shown at */
         int h = display_mode == DISPLAY_BORDERLESS && !res_given ? GetSystemMetrics(SM_CYSCREEN) : res_h;
         render_scale = (h + 239) / 240;
     }
-    psx_exact_on = render_init(render_hw, render_scale) && psx_exact_on; /* the software renderer has no use for it */
+    psx_exact_draw = render_init(render_hw, render_scale) && psx_exact_draw; /* the software renderer has no use for it */
+    psx_exact_on = psx_exact_draw || psx_fps60; /* the pictures between steps move what was drawn */
     psx_gte_init();
     init_boot_params();
     trace_init();
@@ -1392,7 +1515,13 @@ PSXAPI int psx_main(int argc, char **argv)
         {
             psx_fatal("%s has no overlay_entry.", dll);
         }
+        strcpy(overlay_name, name);
         set_overlay_range(module);
+        psx_null_reads_init(overlay_lo, overlay_hi);
+        if (psx_exact_on)
+        {
+            psx_exact_init(module, (uint32_t)(overlay_hi - overlay_lo));
+        }
         psx_log("running %s\n", dll);
         arm_watch(name, module);
         if (setjmp(exec_jump) == 0)

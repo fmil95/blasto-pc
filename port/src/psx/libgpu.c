@@ -5,6 +5,8 @@
  * rectangles, lines and VRAM transfers, so a hardware backend can replace
  * the software one without touching this file.
  */
+#include <emmintrin.h>
+#include <intrin.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -81,6 +83,43 @@ static void set_texwindow(uint32_t w)
     st.tw_off_y = ((w >> 15) & 0x1F) * 8;
 }
 
+/* ---- the halfway picture (tween.c) ------------------------------------------ */
+
+static DRAWENV cur_draw;
+
+/* While a list is drawn into it: what the list says of the frame's buffer goes to the
+ * halfway picture's. What it draws elsewhere (a shadow's texture) stays as it is. */
+static struct
+{
+    int on, inside; /* inside: it is drawing into the buffer */
+    int down;       /* from the frame's buffer to this one */
+    int clip_y0, clip_y1, ofs_y; /* as the list has them */
+} mid;
+
+static void mid_place(void)
+{
+    int down;
+
+    mid.inside = mid.clip_y0 >= cur_draw.clip.y && mid.clip_y0 < cur_draw.clip.y + cur_draw.clip.h &&
+                 st.clip_x0 < cur_draw.clip.x + cur_draw.clip.w;
+    down = mid.inside ? mid.down : 0;
+    st.clip_y0 = mid.clip_y0 + down;
+    st.clip_y1 = mid.clip_y1 + down;
+    draw_ofs_y = mid.ofs_y + down;
+}
+
+/* A corner's word and exact position in the picture being drawn: as psx_exact_load, and
+ * 1 if only the word is known. */
+static int corner(const uint32_t *p, PsxExact *e, uint32_t *word)
+{
+    *word = *p;
+    if (mid.on && mid.inside)
+    {
+        return psx_exact_middle_word(p, *p, e, word);
+    }
+    return psx_exact_load(p, *p, e) ? 2 : 0;
+}
+
 /* ---- primitive decoding (GP0 command words) ------------------------------ */
 
 static int16_t sx(uint32_t w)
@@ -137,8 +176,10 @@ static int cmd_polygon(const uint32_t *w)
     int textured = (op & 0x04) != 0;
     int n = quad ? 4 : 3;
     GpuVertex v[4];
-    int i, k = 0, exact = 0;
-    PsxExact e;
+    int i, k = 0, exact = 0, fixed;
+    int known[4], known_n = 0, by_x = 0, by_y = 0;
+    uint32_t word;
+    PsxExact at[4], e;
     GpuState s;
 
     memset(v, 0, sizeof(v));
@@ -154,12 +195,22 @@ static int cmd_polygon(const uint32_t *w)
             v[i].g = v[0].g;
             v[i].b = v[0].b;
         }
-        set_xy(&v[i], w[k]);
-        if (psx_exact_load(&w[k], w[k], &e))
+        known[i] = corner(&w[k], &e, &word);
+        set_xy(&v[i], word);
+        if (known[i] != 0 && mid.on)
+        {
+            known_n++;
+            by_x += sx(word) - sx(w[k]);
+            by_y += sy(word) - sy(w[k]);
+        }
+        if (known[i] == 2)
         {
             v[i].ex = e.x + draw_ofs_x;
             v[i].ey = e.y + draw_ofs_y;
             v[i].ez = e.z;
+            at[i] = e;
+            e.scale &= ~PSX_EXACT_FIXED;
+            v[i].es = e.scale > PSX_EXACT_BEHIND ? -(float)(1 << (e.scale - PSX_EXACT_BEHIND - 1)) : e.scale > 0 ? (float)(1 << (e.scale - 1)) : 0;
             exact++;
         }
         k++;
@@ -177,6 +228,14 @@ static int cmd_polygon(const uint32_t *w)
             k++;
         }
     }
+    for (i = 0; known_n != 0 && known_n < n && i < n; i++)
+    {
+        if (known[i] == 0) /* with the others, not to tear */
+        {
+            v[i].x += by_x / known_n;
+            v[i].y += by_y / known_n;
+        }
+    }
     s = st;
     s.textured = textured;
     s.raw = textured && (op & 0x01);
@@ -188,17 +247,26 @@ static int cmd_polygon(const uint32_t *w)
     }
     /* all of it exact or none of it: a mix would tear. The size limit is the
      * GPU's own, for corners the GTE cut to its range; exact ones are not. */
-    s.exact = exact == n;
-    if (psx_trace_on && psx_exact_on)
+    s.exact = exact == n && psx_exact_draw;
+    if (psx_trace_on && psx_exact_draw)
     {
         trace_count(s.exact ? TR_EXACT : TR_ROUNDED, 1);
     }
+    fixed = s.exact && (at[0].scale & PSX_EXACT_FIXED) && v[0].es > 0;
     if (s.exact || poly_ok(&v[0], &v[1], &v[2]))
     {
+        if (fixed)
+        {
+            v[0].plane = v[1].plane = v[2].plane = (float)(psx_exact_plane(&at[0], &at[1], &at[2]) / v[0].es);
+        }
         render_triangle(&s, &v[0], &v[1], &v[2]);
     }
     if (quad && (s.exact || poly_ok(&v[1], &v[2], &v[3])))
     {
+        if (fixed)
+        {
+            v[1].plane = v[2].plane = v[3].plane = (float)(psx_exact_plane(&at[1], &at[2], &at[3]) / v[0].es);
+        }
         render_triangle(&s, &v[1], &v[2], &v[3]);
     }
     return k;
@@ -211,6 +279,8 @@ static int cmd_line(const uint32_t *w, int avail)
     int poly = (op & 0x08) != 0;
     GpuVertex a, b;
     GpuState s = st;
+    PsxExact e;
+    uint32_t word;
     int k = 0;
 
     s.textured = 0;
@@ -218,7 +288,8 @@ static int cmd_line(const uint32_t *w, int avail)
     s.semi = (op & 0x02) != 0;
     memset(&a, 0, sizeof(a));
     set_color(&a, w[k++]);
-    set_xy(&a, w[k++]);
+    corner(&w[k++], &e, &word);
+    set_xy(&a, word);
     for (;;)
     {
         if (k >= avail)
@@ -235,7 +306,8 @@ static int cmd_line(const uint32_t *w, int avail)
         {
             set_color(&b, w[k++]);
         }
-        set_xy(&b, w[k++]);
+        corner(&w[k++], &e, &word);
+        set_xy(&b, word);
         render_line(&s, &a, &b);
         a = b;
         if (!poly)
@@ -251,13 +323,22 @@ static int cmd_rect(const uint32_t *w)
     uint32_t op = w[0] >> 24;
     int textured = (op & 0x04) != 0;
     int size = (op >> 3) & 3;
+    PsxExact e;
     GpuVertex c;
     GpuState s = st;
+    uint32_t word;
     int k = 0, wd, ht;
 
     memset(&c, 0, sizeof(c));
     set_color(&c, w[k++]);
-    set_xy(&c, w[k++]);
+    s.exact = corner(&w[k], &e, &word) == 2 && psx_exact_draw;
+    if (s.exact)
+    {
+        c.ex = e.x + draw_ofs_x;
+        c.ey = e.y + draw_ofs_y;
+    }
+    set_xy(&c, word);
+    k++;
     if (textured)
     {
         set_uv(&c, w[k]);
@@ -319,6 +400,16 @@ static void cmd_env(uint32_t w)
             st.check_mask = (w >> 1) & 1;
             break;
     }
+    if (mid.on && w >> 24 >= 0xE3 && w >> 24 <= 0xE5)
+    {
+        switch (w >> 24)
+        {
+            case 0xE3: mid.clip_y0 = st.clip_y0; break;
+            case 0xE4: mid.clip_y1 = st.clip_y1; break;
+            default: mid.ofs_y = draw_ofs_y; break;
+        }
+        mid_place();
+    }
 }
 
 /* Runs `len` command words. */
@@ -347,6 +438,10 @@ static void run_commands(const uint32_t *w, int len)
             uint32_t c = w[i];
             int x = w[i + 1] & 0x3F0, y = (w[i + 1] >> 16) & 0x1FF;
             int wd = ((w[i + 2] & 0x3FF) + 15) & ~15, ht = (w[i + 2] >> 16) & 0x1FF;
+            if (mid.on && x < cur_draw.clip.x + cur_draw.clip.w && y >= cur_draw.clip.y && y < cur_draw.clip.y + cur_draw.clip.h)
+            {
+                y += mid.down;
+            }
             render_fill(x, y, wd, ht,
                         (uint16_t)(((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10)));
             i += 3;
@@ -399,6 +494,8 @@ u_long *ClearOTagR(u_long *ot, int n)
     return ot;
 }
 
+#define LIST_AHEAD 8
+
 void DrawPrim(void *p)
 {
     P_TAG *t = (P_TAG *)p;
@@ -406,18 +503,28 @@ void DrawPrim(void *p)
     run_commands((const uint32_t *)p + 1, t->len);
 }
 
-
-void DrawOTag(u_long *p)
+static void draw_list(u_long *p)
 {
-    P_TAG *t = (P_TAG *)p;
-    int guard = 0;
+    P_TAG *t = (P_TAG *)p, *ahead = t;
+    int guard = 0, near_by = 0; /* how far on `ahead` is */
 
-    if (psx_trace_on)
-    {
-        trace_frame();
-    }
+    render_list(1);
     while (t != NULL)
     {
+        /* The list goes all over memory: what is some primitives further on is fetched while this one
+         * is drawn. One ahead is too late for the exact corners. */
+        while (ahead != NULL && near_by < LIST_AHEAD)
+        {
+            ahead = ahead->addr != PSX_PRIM_END ? (P_TAG *)nextPrim(ahead) : NULL;
+            if (ahead != NULL)
+            {
+                _mm_prefetch((const char *)ahead, _MM_HINT_T0);
+                _mm_prefetch((const char *)ahead + 60, _MM_HINT_T0);
+                psx_exact_soon(ahead);
+                near_by++;
+            }
+        }
+        near_by--;
         if (t->len != 0)
         {
             run_commands((const uint32_t *)t + 1, t->len);
@@ -426,13 +533,78 @@ void DrawOTag(u_long *p)
         {
             break;
         }
-        t = (P_TAG *)(psx_prim_base + t->addr);
+        t = (P_TAG *)nextPrim(t);
         if (++guard > 0x100000)
         {
             psx_log("DrawOTag: runaway list\n");
             break;
         }
     }
+    render_list(0);
+}
+
+/* The halfway picture: MID_WAITS for its blank, then MID_SHOWN until the game switches. */
+enum { MID_NONE, MID_WAITS, MID_SHOWN };
+static volatile long mid_state;
+static DISPENV mid_disp;
+static long mid_since; /* the blank the game's own switch was at */
+
+static void draw_middle(u_long *p)
+{
+    GpuState st_was = st;
+    int ofs_x_was = draw_ofs_x, ofs_y_was = draw_ofs_y, tpage_was = tpage_bits;
+    const DRAWENV *env = &cur_draw;
+
+    if (env->clip.w != disp.disp.w || env->clip.h > 240 || (psx_wide_w != 0) != (env->clip.y >= 512))
+    {
+        return; /* not a picture for the screen */
+    }
+    mid.on = 1;
+    mid.down = PSX_MIDDLE_Y - env->clip.y;
+    mid.clip_y0 = st.clip_y0;
+    mid.clip_y1 = st.clip_y1;
+    mid.ofs_y = draw_ofs_y;
+    mid_place();
+    if (env->isbg)
+    {
+        render_fill(env->clip.x, env->clip.y + mid.down, env->clip.w, env->clip.h,
+                    (uint16_t)((env->r0 >> 3) | ((env->g0 >> 3) << 5) | ((env->b0 >> 3) << 10)));
+    }
+    draw_list(p);
+    mid.on = 0;
+    st = st_was;
+    draw_ofs_x = ofs_x_was;
+    draw_ofs_y = ofs_y_was;
+    tpage_bits = tpage_was;
+    mid_disp = disp;
+    mid_disp.disp.x = env->clip.x;
+    mid_disp.disp.y = PSX_MIDDLE_Y;
+    mid_state = MID_WAITS;
+}
+
+/* The game shows a step for two blanks: the halfway picture to the next goes in the second. */
+int psx_gpu_show_middle(void)
+{
+    return psx_ticks != mid_since && _InterlockedCompareExchange(&mid_state, MID_SHOWN, MID_WAITS) == MID_WAITS;
+}
+
+void DrawOTag(u_long *p)
+{
+    if (psx_trace_on)
+    {
+        trace_frame();
+    }
+    if (psx_tween_ready())
+    {
+        if (cur_draw.clip.x != disp.disp.x || cur_draw.clip.y != disp.disp.y)
+        {
+            /* the step on the screen is whole and this list is for the other buffer: show it now,
+             * as the software renderer takes most of a blank for each of the two pictures */
+            psx_gpu_frame_drawn();
+        }
+        draw_middle(p);
+    }
+    draw_list(p);
     drawsync_pending = 1;
     psx_gpu_frame_drawn();
 }
@@ -470,8 +642,6 @@ DISPENV *SetDefDispEnv(DISPENV *env, int x, int y, int w, int h)
     return env;
 }
 
-static DRAWENV cur_draw;
-
 DRAWENV *PutDrawEnv(DRAWENV *env)
 {
     cur_draw = *env;
@@ -503,6 +673,9 @@ DRAWENV *GetDrawEnv(DRAWENV *env)
 
 DISPENV *PutDispEnv(DISPENV *env)
 {
+    _InterlockedExchange(&mid_state, MID_NONE);
+    mid_since = psx_ticks;
+    psx_tween_step();
     disp = *env;
     disp_switch_time = psx_time();
     disp_switch_pending = 1;
@@ -530,7 +703,7 @@ void SetDispMask(int mask)
 /* Hardware thread, at each vertical blank. */
 int psx_gpu_scanout(uint32_t *dst, int *y, int *w, int *h)
 {
-    DISPENV d = disp;
+    DISPENV d = mid_state == MID_SHOWN ? mid_disp : disp;
     int dw = d.disp.w, dh = d.disp.h;
 
     if (!disp_on || dw <= 0 || dh <= 0)
@@ -548,7 +721,7 @@ int psx_gpu_scanout(uint32_t *dst, int *y, int *w, int *h)
 
 int psx_gpu_display(int *x, int *y, int *w, int *h, int *rgb24)
 {
-    DISPENV d = disp;
+    DISPENV d = mid_state == MID_SHOWN ? mid_disp : disp;
 
     if (!disp_on || d.disp.w <= 0 || d.disp.h <= 0)
     {

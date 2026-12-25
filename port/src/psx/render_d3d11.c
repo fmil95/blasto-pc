@@ -26,6 +26,13 @@
  * CLUT lookup, staying inside the primitive's own texels. Both take samples
  * where they really are, without the half-sample shift.
  *
+ * With exact positions each vertex has its depth too. The game draws a polygon
+ * after those whose farthest corner is farther, so a hill can come over what is in
+ * front of it. Before a batch is drawn, the depth of its nearest solid surface goes to
+ * a target of its own at each sample; then what is clearly behind that is left out. What is
+ * about as near is drawn as the game orders it: roads, signs and shadows lie
+ * on other polygons.
+ *
  * Uploads go through a native R16_UINT texture, readbacks (StoreImage, frame
  * dumps) through a native R16_UINT target. Every entry point takes `lock`:
  * the game thread draws while the window thread presents.
@@ -34,11 +41,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <d3dcompiler.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <emmintrin.h>
 
 #include "psx_internal.h"
 
@@ -51,9 +61,15 @@ static const char shader_src[] =
     "    int4 g_rect;  /* pass parameter */\n"
     "    float4 g_vp;  /* present: viewport x, y, w, h */\n"
     "    float4 g_col; /* fill colour */\n"
+    "    int4 g_dep;   /* place of the depths in VRAM, x and y; are there any? */\n"
     "};\n"
     "Texture2D<float4> g_vram : register(t0);\n"
     "Texture2D<uint> g_upload : register(t1);\n"
+    "#if SAMPLES > 1\n"
+    "Texture2DMS<float, SAMPLES> g_depth : register(t2);\n"
+    "#else\n"
+    "Texture2D<float> g_depth : register(t2);\n"
+    "#endif\n"
     "\n"
     "/* A stored n/31 is off by up to 0.06 of a step after 8 bits; the average\n"
     " * blend leaves halves, which the PS1 rounds down. */\n"
@@ -85,7 +101,9 @@ static const char shader_src[] =
     "    uint tex : TEXCOORD1;\n"
     "    uint clut : TEXCOORD2;\n"
     "    uint twin : TEXCOORD3;\n"
-    "    uint4 lim : TEXCOORD4; /* first and last texel: u, v, u, v */\n"
+    "    int4 lim : TEXCOORD4; /* first and last texel: u, v, u, v */\n"
+    "    float unit : TEXCOORD5; /* of the depth; 0: nothing hides it, negative: whatever is nearer does */\n"
+    "    float plane : TEXCOORD6; /* GpuVertex.plane */\n"
     "};\n"
     "struct VO\n"
     "{\n"
@@ -95,7 +113,9 @@ static const char shader_src[] =
     "    nointerpolation uint tex : TEXCOORD1;\n"
     "    nointerpolation uint clut : TEXCOORD2;\n"
     "    nointerpolation uint twin : TEXCOORD3;\n"
-    "    nointerpolation uint4 lim : TEXCOORD4;\n"
+    "    nointerpolation int4 lim : TEXCOORD4;\n"
+    "    float depth : TEXCOORD5; /* negative as the unit */\n"
+    "    nointerpolation float plane : TEXCOORD6;\n"
     "};\n"
     "\n"
     "VO vs_prim(VI i)\n"
@@ -112,6 +132,19 @@ static const char shader_src[] =
     "    o.clut = i.clut;\n"
     "    o.twin = i.twin;\n"
     "    o.lim = i.lim;\n"
+    "    o.depth = i.unit != 0.0 ? i.pos.z / i.unit : 0.0;\n"
+    "    o.plane = i.plane;\n"
+    "    return o;\n"
+    "}\n"
+    "/* The solid ones with a depth, for the target of those: it keeps 1 / depth. */\n"
+    "VO vs_depth(VI i)\n"
+    "{\n"
+    "    VO o = vs_prim(i);\n"
+    "    o.pos.z = abs(i.unit);\n"
+    "    if (i.unit == 0.0 || ((i.tex >> 22) & 4u) != 0u)\n"
+    "    {\n"
+    "        o.pos = float4(0.0, 0.0, -1.0, 1.0);\n"
+    "    }\n"
     "    return o;\n"
     "}\n"
     "\n"
@@ -134,11 +167,24 @@ static const char shader_src[] =
     "{\n"
     "    int mx = int(i.twin & 255u), my = int((i.twin >> 8) & 255u);\n"
     "    int ox = int((i.twin >> 16) & 255u), oy = int(i.twin >> 24);\n"
+    "    int row = v, column = u;\n"
     "    int2 tp = int2(i.tex & 1023u, (i.tex >> 10) & 1023u);\n"
     "    int2 cl = int2(i.clut & 1023u, (i.clut >> 10) & 1023u);\n"
     "    uint mode = (i.tex >> 20) & 3u;\n"
     "    u = ((u & 255) & ~mx) | (ox & mx);\n"
     "    v = ((v & 255) & ~my) | (oy & my);\n"
+    "    if ((i.tex >> 31) != 0u)\n"
+    "    {\n"
+    "        /* goes round (set_limits) */\n"
+    "        int first = i.lim.y & 255, rows = ((i.lim.y >> 8) & 255) + 1;\n"
+    "        v = first + int(uint(row - first + 4 * rows) % uint(rows));\n"
+    "        if (i.lim.z < i.lim.x)\n"
+    "        {\n"
+    "            /* and so do its columns (join_tiles) */\n"
+    "            int cols = i.lim.x - i.lim.z;\n"
+    "            u = i.lim.x + int(uint(column - i.lim.x + 1024 * cols) % uint(cols));\n"
+    "        }\n"
+    "    }\n"
     "    if (mode == 0u)\n"
     "    {\n"
     "        uint w = load16(tp + int2(u >> 2, v));\n"
@@ -156,7 +202,35 @@ static const char shader_src[] =
     "    return float3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u));\n"
     "}\n"
     "\n"
-    "PO ps_prim(VO i)\n"
+    "/* Whether something is clearly nearer, all over the pixel. */\n"
+    "bool hidden(VO i)\n"
+    "{\n"
+    "    int2 p = int2(i.pos.xy) - g_dep.xy;\n"
+    "#if SAMPLES > 1\n"
+    "    float d = 1.0;\n"
+    "    [unroll] for (int k = 0; k < SAMPLES; k++)\n"
+    "    {\n"
+    "        d = min(d, g_depth.Load(p, k));\n"
+    "    }\n"
+    "#else\n"
+    "    float d = g_depth.Load(int3(p, 0));\n"
+    "    d = min(d, min(g_depth.Load(int3(p.x - 1, p.y, 0)), g_depth.Load(int3(p.x + 1, p.y, 0))));\n"
+    "    d = min(d, min(g_depth.Load(int3(p.x, p.y - 1, 0)), g_depth.Load(int3(p.x, p.y + 1, 0))));\n"
+    "#endif\n"
+    "    if (i.depth < 0.0)\n"
+    "    {\n"
+    "        return -i.depth * d * 0.998 > 1.0 + d;\n"
+    "    }\n"
+    "    /* of what holds still: what is nearer has to lie in its plane, or almost, as a sign on a wall does.\n"
+    "     * How far off that is does not depend on where the camera is, so nothing changes as it moves */\n"
+    "    if (i.plane * (i.depth * d - 1.0) > (PLANE_UNITS + 0.002 * i.depth) * i.depth * d)\n"
+    "    {\n"
+    "        return true;\n"
+    "    }\n"
+    "    return i.depth * d * NEAR_ENOUGH > 1.0 + NEAR_UNITS * d;\n"
+    "}\n"
+    "\n"
+    "PO prim(VO i)\n"
     "{\n"
     "    uint fl = i.tex >> 22;\n"
     "    int2 np = int2(i.pos.xy) / g_misc.x;\n"
@@ -167,6 +241,8 @@ static const char shader_src[] =
     "    float3 f;\n"
     "    if ((fl & 1u) != 0u)\n"
     "    {\n"
+    "        bool round = (fl & 512u) != 0u;\n"
+    "        i.uv.y -= round ? float(i.lim.w) / 256.0 : 0.0;\n"
     "        int2 n = int2(floor(i.uv + 0.001));\n"
     "        uint t = texel(i, n.x, n.y);\n"
     "        if ((g_misc.w & 1) != 0)\n"
@@ -175,6 +251,16 @@ static const char shader_src[] =
     "             * a sample mostly clear is clear. The nearest one seen gives the\n"
     "             * semi-transparency bit. */\n"
     "            int2 lo = min(int2(i.lim.xy), n), hi = max(int2(i.lim.zw), n);\n"
+    "            if (round)\n"
+    "            {\n"
+    "                lo.y = -1024;\n"
+    "                hi.y = 1024;\n"
+    "                if (i.lim.z < i.lim.x)\n"
+    "                {\n"
+    "                    lo.x = -1024;\n"
+    "                    hi.x = 1024;\n"
+    "                }\n"
+    "            }\n"
     "            float2 c = i.uv - 0.5;\n"
     "            int2 b = int2(floor(c));\n"
     "            float2 fr = c - float2(b);\n"
@@ -267,6 +353,18 @@ static const char shader_src[] =
     "    }\n"
     "    return o;\n"
     "}\n"
+    "PO ps_prim(VO i)\n"
+    "{\n"
+    "    if (g_dep.z != 0 && i.depth != 0.0 && hidden(i))\n"
+    "    {\n"
+    "        discard;\n"
+    "    }\n"
+    "    return prim(i);\n"
+    "}\n"
+    "void ps_depth(VO i)\n"
+    "{\n"
+    "    prim(i); /* for the texels that are not drawn */\n"
+    "}\n"
     "\n"
     "float4 ps_upload(float4 p : SV_Position) : SV_Target\n"
     "{\n"
@@ -339,7 +437,10 @@ typedef struct
     uint32_t tex;  /* tpage x | tpage y << 10 | mode << 20 | flags << 22 */
     uint32_t clut; /* x | y << 10 */
     uint32_t twin; /* mask x | mask y << 8 | offset x << 16 | offset y << 24 */
-    uint16_t lim[4]; /* first and last texel used: u, v, u, v */
+    int16_t lim[4]; /* first and last texel used: u, v, u, v (with FL_ROUND see set_limits) */
+    float unit;     /* GpuVertex.es */
+    float plane;    /* GpuVertex.plane */
+    float ox, oy;   /* x, y before grow() */
 } Vtx;
 
 /* flags in Vtx.tex, the shader's `fl` */
@@ -348,6 +449,7 @@ typedef struct
 #define FL_SEMI 4
 #define FL_DITHER 32
 #define FL_SET_MASK 64
+#define FL_ROUND 512 /* GpuState.scroll_h */
 /* << 3: blending mode; << 7: pass (0 every pixel, 1 opaque texels, 2 semi) */
 
 /* Consts.misc[3], the shader's g_misc.w */
@@ -374,9 +476,10 @@ typedef struct
     int rect[4];
     float vp[4];
     float col[4];
+    int dep[4];
 } Consts;
 
-#define MAX_VERTS (3 * 65536)
+#define MAX_VERTS (3 * 131072)
 #define MAX_RANGES 4096
 
 static CRITICAL_SECTION lock;
@@ -393,11 +496,23 @@ static ID3D11VertexShader *vs_prim, *vs_full;
 static ID3D11PixelShader *ps_prim, *ps_upload, *ps_move, *ps_fill, *ps_encode, *ps_present;
 static ID3D11BlendState *blend_states[BLEND_COUNT];
 static ID3D11RasterizerState *raster;
+static ID3D11Texture2D *depth_tex; /* the nearest depths of a part of VRAM: where a picture is drawn */
+static ID3D11DepthStencilView *depth_dsv;
+static ID3D11ShaderResourceView *depth_srv;
+static ID3D11VertexShader *vs_depth;
+static ID3D11PixelShader *ps_depth;
+static ID3D11DepthStencilState *depth_state;
+static int depth_w, depth_h; /* its size; -1: it cannot be made */
+static D3D11_RECT depth_at;
+static int depth_old = 1;    /* another picture's */
+static int depths;           /* vertices with a depth in the batch */
 static IDXGISwapChain1 *swap;
+static HANDLE swap_room; /* set for each picture that there is room for in the queue to the screen; or NULL */
 static HWND swap_hwnd;
 static int swap_w, swap_h;
 
 static Vtx verts[MAX_VERTS];
+static unsigned batch = 1; /* counts the times verts was sent off */
 static int nverts;
 static Range ranges[MAX_RANGES];
 static int nranges;
@@ -409,12 +524,15 @@ static uint16_t readback_buf[1024 * VRAM_MAX_H];
 static ID3DBlob *compile(const char *entry, const char *target)
 {
     ID3DBlob *code = NULL, *err = NULL;
-    char lines[16], mask[16];
-    const D3D_SHADER_MACRO defs[] = {{"VRAM_H", lines}, {"VRAM_YMASK", mask}, {NULL, NULL}};
+    char lines[16], mask[16], count[16];
+    /* how far behind counts as clearly: a 30th more, and 8 units; and how far off its plane, for what holds still */
+    const D3D_SHADER_MACRO defs[] = {{"VRAM_H", lines}, {"VRAM_YMASK", mask}, {"SAMPLES", count},
+                                     {"NEAR_ENOUGH", "(30.0 / 31.0)"}, {"NEAR_UNITS", "8.0"}, {"PLANE_UNITS", "1.0"}, {NULL, NULL}};
     HRESULT hr;
 
     snprintf(lines, sizeof(lines), "%d", psx_vram_h);
     snprintf(mask, sizeof(mask), "%d", psx_vram_ymask);
+    snprintf(count, sizeof(count), "%d", samples > 1 ? samples : 1);
     hr = D3DCompile(shader_src, sizeof(shader_src) - 1, "render_d3d11", defs, NULL, entry, target,
                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr))
@@ -500,7 +618,9 @@ static int create_objects(void)
         {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 4, DXGI_FORMAT_R16G16B16A16_UINT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 4, DXGI_FORMAT_R16G16B16A16_SINT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 5, DXGI_FORMAT_R32_FLOAT, 0, 52, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 6, DXGI_FORMAT_R32_FLOAT, 0, 56, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     static const float zero[4] = {0, 0, 0, 0};
     D3D11_BUFFER_DESC bd;
@@ -604,6 +724,25 @@ static int create_objects(void)
     if (FAILED(ID3D11Device_CreateRasterizerState(dev, &rd, &raster)))
     {
         return 0;
+    }
+
+    /* without these there are just no depths */
+    code = compile("vs_depth", "vs_4_0");
+    if (code != NULL)
+    {
+        D3D11_DEPTH_STENCIL_DESC dd;
+
+        memset(&dd, 0, sizeof(dd));
+        dd.DepthEnable = TRUE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        dd.DepthFunc = D3D11_COMPARISON_GREATER;
+        ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &vs_depth);
+        ID3D11Device_CreateDepthStencilState(dev, &dd, &depth_state);
+        ID3D10Blob_Release(code);
+    }
+    if (!make_ps("ps_depth", &ps_depth) || vs_depth == NULL || depth_state == NULL)
+    {
+        depth_w = -1;
     }
 
     ID3D11DeviceContext_ClearRenderTargetView(ctx, vram_rtv, zero);
@@ -710,22 +849,138 @@ static D3D11_RECT vram_rect(int x, int y, int w, int h)
     return r;
 }
 
+static void draw_ranges(int blend)
+{
+    int i;
+
+    for (i = 0; i < nranges; i++)
+    {
+        D3D11_RECT sc = ranges[i].scissor;
+
+        if (blend)
+        {
+            ID3D11DeviceContext_OMSetBlendState(ctx, blend_states[ranges[i].blend], NULL, 0xFFFFFFFF);
+        }
+        else
+        {
+            sc.left -= depth_at.left;
+            sc.right -= depth_at.left;
+            sc.top -= depth_at.top;
+            sc.bottom -= depth_at.top;
+        }
+        ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &sc);
+        ID3D11DeviceContext_Draw(ctx, ranges[i].count, ranges[i].start);
+    }
+}
+
+static int make_depth(int w, int h)
+{
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+
+    if (depth_tex != NULL)
+    {
+        ID3D11ShaderResourceView_Release(depth_srv);
+        ID3D11DepthStencilView_Release(depth_dsv);
+        ID3D11Texture2D_Release(depth_tex);
+        depth_srv = NULL;
+        depth_dsv = NULL;
+        depth_tex = NULL;
+    }
+    memset(&dd, 0, sizeof(dd));
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = samples > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+    memset(&sd, 0, sizeof(sd));
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = samples > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = samples > 1 ? 0 : 1;
+    depth_w = w;
+    depth_h = h;
+    if (!make_texture(w, h, samples > 1 ? samples : 1, DXGI_FORMAT_R32_TYPELESS,
+                      D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &depth_tex) ||
+        FAILED(ID3D11Device_CreateDepthStencilView(dev, (ID3D11Resource *)depth_tex, &dd, &depth_dsv)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)depth_tex, &sd, &depth_srv)))
+    {
+        psx_log("d3d11: no depths for the picture (%dx%d)\n", w, h);
+        depth_w = -1;
+        return 0;
+    }
+    return 1;
+}
+
+/* The nearest depths of the batch, which is in vb, into the target for them. Returns whether there are any. */
+static int draw_depths(void)
+{
+    ID3D11ShaderResourceView *none = NULL;
+    D3D11_RECT at;
+    D3D11_VIEWPORT vp;
+    int i;
+
+    if (depths == 0 || depth_w < 0)
+    {
+        return 0;
+    }
+    at = ranges[0].scissor;
+    for (i = 1; i < nranges; i++)
+    {
+        const D3D11_RECT *r = &ranges[i].scissor;
+
+        at.left = r->left < at.left ? r->left : at.left;
+        at.top = r->top < at.top ? r->top : at.top;
+        at.right = r->right > at.right ? r->right : at.right;
+        at.bottom = r->bottom > at.bottom ? r->bottom : at.bottom;
+    }
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &none);
+    if (depth_old || at.left < depth_at.left || at.top < depth_at.top || at.right > depth_at.right || at.bottom > depth_at.bottom)
+    {
+        int w = at.right - at.left, h = at.bottom - at.top;
+
+        if ((w > depth_w || h > depth_h) && !make_depth(w > depth_w ? w : depth_w, h > depth_h ? h : depth_h))
+        {
+            return 0;
+        }
+        depth_at = at;
+        depth_old = 0;
+        ID3D11DeviceContext_ClearDepthStencilView(ctx, depth_dsv, D3D11_CLEAR_DEPTH, 0, 0);
+    }
+    /* VRAM's own pixels and samples, moved: the same ones are covered */
+    vp.TopLeftX = (float)-depth_at.left;
+    vp.TopLeftY = (float)-depth_at.top;
+    vp.Width = (float)vram_w;
+    vp.Height = (float)vram_h;
+    vp.MinDepth = 0;
+    vp.MaxDepth = 1;
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, depth_dsv);
+    ID3D11DeviceContext_OMSetDepthStencilState(ctx, depth_state, 0);
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    ID3D11DeviceContext_VSSetShader(ctx, vs_depth, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, ps_depth, NULL, 0);
+    draw_ranges(0);
+    return 1;
+}
+
+static void join_tiles(void);
+static void settle_layers(void);
+
 /* Draws the batched primitives. */
 static void flush(void)
 {
     D3D11_MAPPED_SUBRESOURCE m;
     UINT stride = sizeof(Vtx), offset = 0;
     Consts c;
-    int i;
+    int hides;
 
+    batch++;
     if (nverts == 0)
     {
-        nranges = 0;
+        depths = nranges = 0;
         return;
     }
+    settle_layers();
+    join_tiles();
     if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
     {
-        nverts = nranges = 0;
+        depths = nverts = nranges = 0;
         return;
     }
     memcpy(m.pData, verts, nverts * sizeof(Vtx));
@@ -737,15 +992,21 @@ static void flush(void)
     ID3D11DeviceContext_IASetInputLayout(ctx, layout);
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vb, &stride, &offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    hides = draw_depths();
+    if (hides)
+    {
+        c.dep[0] = depth_at.left;
+        c.dep[1] = depth_at.top;
+        c.dep[2] = 1;
+        set_consts(&c);
+        bind_target(vram_rtv, read_srv, NULL, vram_w, vram_h);
+        ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &depth_srv);
+    }
     ID3D11DeviceContext_VSSetShader(ctx, vs_prim, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, ps_prim, NULL, 0);
-    for (i = 0; i < nranges; i++)
-    {
-        ID3D11DeviceContext_OMSetBlendState(ctx, blend_states[ranges[i].blend], NULL, 0xFFFFFFFF);
-        ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &ranges[i].scissor);
-        ID3D11DeviceContext_Draw(ctx, ranges[i].count, ranges[i].start);
-    }
-    nverts = nranges = 0;
+    draw_ranges(1);
+    depths = nverts = nranges = 0;
 }
 
 /* ---- the VRAM copy ----------------------------------------------------------------- */
@@ -834,6 +1095,44 @@ static void need_texels(const GpuState *st, int u0, int u1, int v0, int v1)
     }
 }
 
+/* The game thread has the lock for a whole list of primitives: taking it for
+ * each triangle took longer than some of them. */
+static int drawing;
+static unsigned list_no = 1; /* counts the lists */
+
+void d3d_list(int on)
+{
+    if (on)
+    {
+        EnterCriticalSection(&lock);
+        drawing = 1;
+        flush();
+        depth_old = 1;
+        list_no++;
+    }
+    else
+    {
+        drawing = 0;
+        LeaveCriticalSection(&lock);
+    }
+}
+
+static void take_lock(void)
+{
+    if (!drawing)
+    {
+        EnterCriticalSection(&lock);
+    }
+}
+
+static void give_lock(void)
+{
+    if (!drawing)
+    {
+        LeaveCriticalSection(&lock);
+    }
+}
+
 /* ---- primitives -------------------------------------------------------------------- */
 
 /* Room for `n` vertices drawn with `blend` inside st's draw area. */
@@ -886,7 +1185,7 @@ static void words(const GpuState *st, int pass, uint32_t w[3])
 {
     uint32_t fl = (st->textured ? FL_TEXTURED : 0) | (st->raw ? FL_RAW : 0) | (st->semi ? FL_SEMI : 0) |
                   ((uint32_t)(st->abr & 3) << 3) | (st->dither ? FL_DITHER : 0) | (st->set_mask ? FL_SET_MASK : 0) |
-                  ((uint32_t)pass << 7);
+                  ((uint32_t)pass << 7) | (st->textured && st->scroll_h ? FL_ROUND : 0);
 
     w[0] = (uint32_t)(st->tpage_x & 1023) | ((uint32_t)(st->tpage_y & 1023) << 10) | ((uint32_t)(st->tex_mode & 3) << 20) |
            (fl << 22);
@@ -908,21 +1207,31 @@ static void put(Vtx *o, const uint32_t w[3], float x, float y, const GpuVertex *
     o->tex = w[0];
     o->clut = w[1];
     o->twin = w[2];
+    o->unit = 0;
+    o->plane = 0;
+    o->ox = x;
+    o->oy = y;
 }
 
 /* The texels a primitive may use, for filtering: from..to in both directions. A
  * polygon's or rectangle's right and bottom edges are not drawn, so the last
- * texel is the one before `to`. */
-static void set_limits(Vtx *o, int n, int u0, int v0, int u1, int v1)
+ * texel is the one before `to`. A texture that goes round has its rows in place of the
+ * limits in v: the first one and how many, and how far back it is, in 1/256. */
+static void set_limits(const GpuState *st, Vtx *o, int n, int u0, int v0, int u1, int v1)
 {
     int i;
 
     for (i = 0; i < n; i++)
     {
-        o[i].lim[0] = (uint16_t)u0;
-        o[i].lim[1] = (uint16_t)v0;
-        o[i].lim[2] = (uint16_t)(u1 > u0 ? u1 - 1 : u0);
-        o[i].lim[3] = (uint16_t)(v1 > v0 ? v1 - 1 : v0);
+        o[i].lim[0] = (int16_t)u0;
+        o[i].lim[1] = (int16_t)v0;
+        o[i].lim[2] = (int16_t)(u1 > u0 ? u1 - 1 : u0);
+        o[i].lim[3] = (int16_t)(v1 > v0 ? v1 - 1 : v0);
+        if (st->textured && st->scroll_h)
+        {
+            o[i].lim[1] = (int16_t)(st->scroll_v | (st->scroll_h - 1) << 8);
+            o[i].lim[3] = (int16_t)(st->scroll_back * 256);
+        }
     }
 }
 
@@ -939,14 +1248,468 @@ static int clip_box(const GpuState *st, int *x0, int *y0, int *x1, int *y1)
 #define MIN3(a, b, c) ((a) < (b) ? ((a) < (c) ? (a) : (c)) : ((b) < (c) ? (b) : (c)))
 #define MAX3(a, b, c) ((a) > (b) ? ((a) > (c) ? (a) : (c)) : ((b) > (c) ? (b) : (c)))
 
+/* Models do not always meet to the last bit: a corner of one may lie on another's
+ * edge, rounded to a whole unit. Moves the edges of an exact triangle out by about
+ * a unit, so that nothing shows between them. */
+#define GROW_UNIT 220.0f /* a unit's size on the screen at a depth of 1 */
+#define GROW_MAX 1.0f   /* of the PS1's pixels */
+#define TURN(v) _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)) /* each corner's next one */
+#define BACK(v) _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)) /* and the one before */
+
+/* the three corners at once */
+static void grow(Vtx *o)
+{
+    __m128 x = _mm_setr_ps(o[0].x, o[1].x, o[2].x, 0), y = _mm_setr_ps(o[0].y, o[1].y, o[2].y, 0);
+    __m128 z = _mm_setr_ps(o[0].z, o[1].z, o[2].z, 1);
+    /* the edge from each corner to the next: which way is out */
+    __m128 dx = _mm_sub_ps(TURN(x), x), dy = _mm_sub_ps(TURN(y), y);
+    __m128 len2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+    __m128 cross = _mm_sub_ps(_mm_mul_ps(dx, TURN(dy)), _mm_mul_ps(dy, TURN(dx)));
+    __m128 out, nx, ny, px, py, by, d;
+    float area = _mm_cvtss_f32(cross), move[4];
+
+    if ((area < 0.01f && area > -0.01f) || (_mm_movemask_ps(_mm_cmplt_ps(len2, _mm_set1_ps(1e-12f))) & 7))
+    {
+        return;
+    }
+    out = _mm_div_ps(_mm_set1_ps(area > 0 ? 1.0f : -1.0f), _mm_sqrt_ps(len2));
+    nx = _mm_mul_ps(dy, out);
+    ny = _mm_mul_ps(dx, _mm_sub_ps(_mm_setzero_ps(), out));
+    px = BACK(nx);
+    py = BACK(ny);
+    by = _mm_min_ps(_mm_max_ps(_mm_div_ps(_mm_set1_ps(GROW_UNIT), z), _mm_set1_ps(0.5f / scale)), _mm_set1_ps(GROW_MAX));
+    d = _mm_add_ps(_mm_set1_ps(1), _mm_add_ps(_mm_mul_ps(px, nx), _mm_mul_ps(py, ny)));
+    d = _mm_div_ps(by, _mm_max_ps(d, _mm_set1_ps(0.25f))); /* a sharp corner does not go far */
+    _mm_storeu_ps(move, _mm_add_ps(x, _mm_mul_ps(_mm_add_ps(px, nx), d)));
+    o[0].x = move[0];
+    o[1].x = move[1];
+    o[2].x = move[2];
+    _mm_storeu_ps(move, _mm_add_ps(y, _mm_mul_ps(_mm_add_ps(py, ny), d)));
+    o[0].y = move[0];
+    o[1].y = move[1];
+    o[2].y = move[2];
+}
+
+/* Some models have a see-through layer right on top of a solid one (the foam of So Cal's
+ * wave). A solid triangle there, or one next to it, must keep its size: grown over its
+ * neighbor it would wipe out a strip of the layer that is there already, a dark line, or get
+ * a strip of the layer that comes later as well, a bright one. So before a batch is drawn,
+ * those get their own size back (ox, oy).
+ *
+ * There are few layers and many solid triangles, so these are only told by some bits of
+ * where their corners are, until those are the same as a layer's. */
+#define LAYER_BITS 16
+#define LAYER_SLOTS 16384 /* a power of 2 */
+static struct
+{
+    int at; /* in verts */
+    uint16_t bits[3];
+} solids[MAX_VERTS / 3];
+static int layers[MAX_VERTS / 3]; /* see-through triangles, in verts */
+static int nsolids, nlayers;
+static uint32_t may_be[(1 << LAYER_BITS) / 32]; /* a see-through one's corner has these bits */
+static uint32_t beside[(1 << LAYER_BITS) / 32]; /* a layer's corner has, in this list */
+static uint64_t beside_keys[LAYER_SLOTS];       /* those corners */
+static int nbeside;
+static unsigned beside_list;
+
+#define BIT(set, n) ((set)[(n) >> 5] >> ((n) & 31) & 1)
+#define SET_BIT(set, n) ((set)[(n) >> 5] |= 1u << ((n) & 31))
+
+static __forceinline uint16_t corner_bits(const Vtx *o)
+{
+    return (uint16_t)((((uint32_t)_mm_cvtsi128_si32(_mm_castps_si128(_mm_load_ss(&o->ox))) * 0x9E3779B1u) ^
+                       (uint32_t)_mm_cvtsi128_si32(_mm_castps_si128(_mm_load_ss(&o->oy)))) * 0x85EBCA77u >> (32 - LAYER_BITS));
+}
+
+static uint64_t corner_key(const Vtx *o)
+{
+    uint32_t w[3];
+    uint64_t k;
+
+    memcpy(&w[0], &o->ox, 4);
+    memcpy(&w[1], &o->oy, 4);
+    memcpy(&w[2], &o->z, 4);
+    k = (w[0] | (uint64_t)w[1] << 32) * 0x9E3779B97F4A7C15u;
+    k = ((k ^ k >> 29) + w[2]) * 0xBF58476D1CE4E5B9u;
+    k ^= k >> 32;
+    return k != 0 ? k : 1;
+}
+
+/* the same for the corners in any order */
+static uint64_t triangle_key(const Vtx *o)
+{
+    return corner_key(&o[0]) + corner_key(&o[1]) + corner_key(&o[2]);
+}
+
+/* is it a layer's corner? With `add`, it is from now on */
+static int beside_layer(uint64_t key, int add)
+{
+    int n = (int)(key & (LAYER_SLOTS - 1));
+
+    for (; beside_keys[n] != 0; n = (n + 1) & (LAYER_SLOTS - 1))
+    {
+        if (beside_keys[n] == key)
+        {
+            return 1;
+        }
+    }
+    if (add && nbeside < LAYER_SLOTS / 2)
+    {
+        beside_keys[n] = key;
+        nbeside++;
+    }
+    return 0;
+}
+
+/* a triangle for the batch, whose vertices are at `o` */
+static __forceinline void add_solid(Vtx *o)
+{
+    solids[nsolids].at = (int)(o - verts);
+    solids[nsolids].bits[0] = corner_bits(&o[0]);
+    solids[nsolids].bits[1] = corner_bits(&o[1]);
+    solids[nsolids].bits[2] = corner_bits(&o[2]);
+    nsolids++;
+    grow(o);
+}
+
+static void add_layer(Vtx *o)
+{
+    layers[nlayers++] = (int)(o - verts);
+}
+
+/* The batch is about to be drawn. */
+static void settle_layers(void)
+{
+    static struct
+    {
+        uint64_t key;
+        int at;
+    } seen[MAX_VERTS / 3 * 2 > 65536 ? 262144 : 65536]; /* the see-through ones, by triangle_key */
+    const int slots = (int)(sizeof(seen) / sizeof(seen[0]));
+    int i, k, n, size;
+
+    if (beside_list != list_no)
+    {
+        beside_list = list_no;
+        if (nbeside != 0)
+        {
+            memset(beside, 0, sizeof(beside));
+            memset(beside_keys, 0, sizeof(beside_keys));
+            nbeside = 0;
+        }
+    }
+    if (nlayers != 0 && nsolids != 0)
+    {
+        for (size = 256; size < nlayers * 2 && size < slots; size *= 2)
+        {
+        }
+        memset(seen, 0, size * sizeof(seen[0]));
+        memset(may_be, 0, sizeof(may_be));
+        for (i = 0; i < nlayers && i < slots / 2; i++)
+        {
+            const Vtx *o = &verts[layers[i]];
+            uint64_t key = triangle_key(o);
+
+            for (k = 0; k < 3; k++)
+            {
+                n = corner_bits(&o[k]);
+                SET_BIT(may_be, n);
+            }
+            for (n = (int)(key & (size - 1)); seen[n].key != 0 && seen[n].key != key; n = (n + 1) & (size - 1))
+            {
+            }
+            seen[n].key = key;
+            seen[n].at = layers[i]; /* the last one there */
+        }
+        for (i = 0; i < nsolids; i++)
+        {
+            if (BIT(may_be, solids[i].bits[0]) && BIT(may_be, solids[i].bits[1]) && BIT(may_be, solids[i].bits[2]))
+            {
+                const Vtx *o = &verts[solids[i].at];
+                uint64_t key = triangle_key(o);
+
+                for (n = (int)(key & (size - 1)); seen[n].key != 0 && seen[n].key != key; n = (n + 1) & (size - 1))
+                {
+                }
+                if (seen[n].key == key && seen[n].at > solids[i].at)
+                {
+                    for (k = 0; k < 3; k++)
+                    {
+                        SET_BIT(beside, solids[i].bits[k]);
+                        beside_layer(corner_key(&o[k]), 1);
+                    }
+                }
+            }
+        }
+    }
+    if (nbeside != 0)
+    {
+        for (i = 0; i < nsolids; i++)
+        {
+            Vtx *o = &verts[solids[i].at];
+
+            if ((BIT(beside, solids[i].bits[0]) && beside_layer(corner_key(&o[0]), 0)) ||
+                (BIT(beside, solids[i].bits[1]) && beside_layer(corner_key(&o[1]), 0)) ||
+                (BIT(beside, solids[i].bits[2]) && beside_layer(corner_key(&o[2]), 0)))
+            {
+                for (k = 0; k < 3; k++)
+                {
+                    o[k].x = o[k].ox;
+                    o[k].y = o[k].oy;
+                }
+            }
+        }
+    }
+    nsolids = nlayers = 0;
+}
+
+/* ---- the sky ---- */
+
+/* The sky is one picture cut into tiles, and so are the hills around a level. A tile ends at one
+ * texel and the next one begins at the one after it (63 and 64), and with filtering each kept to
+ * its own: the tiles could be told apart. Here tiles of a picture that share a corner get the same
+ * place in the picture there, and their texels may come from anywhere in it.
+ *
+ * Tiles outside the screen are not drawn, so which ones share a corner changes as the camera
+ * turns, and the sky would tremble. The place that the most tiles agreed on is kept for each.
+ *
+ * The water of So Cal is the same, but its picture goes round in both directions (set_scroll). */
+#define TILES 8192      /* triangles */
+#define TILE_SLOTS 8192 /* a power of 2 */
+#define TILE_GAP 2      /* texels */
+#define TILE_FORGET 1000 /* ms without a sky: another level may have another picture there */
+static int tiles[TILES], ntiles; /* where they are in verts */
+static struct
+{
+    short u, w, h; /* of a picture that goes round: its first column, and its size (0: it does not) */
+} tile_round[TILES];
+
+typedef struct
+{
+    uint32_t key[5]; /* Vtx.tex, clut, twin, and the texels of the corners */
+    int used, around;
+    int count[3];
+    float to[3][2];
+    float u0, v0, u1, v1;
+} KeptTile;
+static KeptTile kept[TILE_SLOTS];
+static int nkept;
+
+static KeptTile *kept_tile(const Vtx *o)
+{
+    uint32_t key[5], h = 0;
+    int i;
+
+    key[0] = o->tex;
+    key[1] = o->clut;
+    key[2] = o->twin;
+    key[3] = (uint32_t)o[0].u | (uint32_t)o[0].v << 8 | (uint32_t)o[1].u << 16 | (uint32_t)o[1].v << 24;
+    key[4] = (uint32_t)o[2].u | (uint32_t)o[2].v << 8;
+    for (i = 0; i < 5; i++)
+    {
+        h = (h ^ key[i]) * 0x9E3779B1u;
+        h ^= h >> 15;
+    }
+    for (h &= TILE_SLOTS - 1; kept[h].used; h = (h + 1) & (TILE_SLOTS - 1))
+    {
+        if (memcmp(kept[h].key, key, sizeof(key)) == 0)
+        {
+            return &kept[h];
+        }
+    }
+    memcpy(kept[h].key, key, sizeof(key));
+    nkept++;
+    return &kept[h]; /* a new one: used is 0 */
+}
+
+static int tile_of(int *up, int t)
+{
+    while (up[t] != t)
+    {
+        t = up[t] = up[up[t]];
+    }
+    return t;
+}
+
+static void join_tiles(void)
+{
+    static int first[TILE_SLOTS], next[TILES * 3], up[TILES];
+    static float to[TILES * 3][2];
+    static int counts[TILES * 3];
+    static DWORD last;
+    static struct
+    {
+        float u0, v0, u1, v1;
+        int count, around;
+    } sheet[TILES];
+    static char around[TILES]; /* the picture goes on from its right side to its left */
+    int i, j, k, n = ntiles;
+    DWORD now;
+
+    ntiles = 0;
+    if (n < 2)
+    {
+        return;
+    }
+    now = GetTickCount();
+    if (now - last > TILE_FORGET || nkept > TILE_SLOTS / 2)
+    {
+        memset(kept, 0, sizeof(kept));
+        nkept = 0;
+    }
+    last = now;
+    memset(first, -1, sizeof(first));
+    memset(around, 0, sizeof(around));
+    for (i = 0; i < n; i++)
+    {
+        up[i] = i;
+    }
+    for (i = 0; i < n * 3; i++)
+    {
+        const Vtx *a = &verts[tiles[i / 3] + i % 3];
+        float w[3];
+        uint32_t h[3], slot;
+
+        w[0] = a->ox;
+        w[1] = a->oy;
+        w[2] = a->z;
+        memcpy(h, w, sizeof(h));
+        slot = ((h[0] * 0x9E3779B1u ^ h[1]) * 0x85EBCA77u ^ h[2]) * 0xC2B2AE3Du >> 19;
+        next[i] = first[slot];
+        first[slot] = i;
+    }
+    for (i = 0; i < n * 3; i++)
+    {
+        const Vtx *a = &verts[tiles[i / 3] + i % 3];
+        float w[3], du = 0, dv = 0;
+        uint32_t h[3], slot;
+        int count = 0;
+
+        w[0] = a->ox;
+        w[1] = a->oy;
+        w[2] = a->z;
+        memcpy(h, w, sizeof(h));
+        slot = ((h[0] * 0x9E3779B1u ^ h[1]) * 0x85EBCA77u ^ h[2]) * 0xC2B2AE3Du >> 19;
+        for (j = first[slot]; j >= 0; j = next[j])
+        {
+            const Vtx *b = &verts[tiles[j / 3] + j % 3];
+            float u = b->u - a->u, v = b->v - a->v;
+            float w = (float)(tile_round[i / 3].w ? tile_round[i / 3].w : 256), h = (float)tile_round[i / 3].h;
+            int wraps = u > w / 2 || u < -w / 2;
+
+            u -= u > w / 2 ? w : u < -w / 2 ? -w : 0;
+            v -= v > h / 2 ? h : v < -h / 2 ? -h : 0;
+            if (b->ox != a->ox || b->oy != a->oy || b->z != a->z || b->tex != a->tex || b->clut != a->clut ||
+                b->twin != a->twin || u > TILE_GAP || u < -TILE_GAP || v > TILE_GAP || v < -TILE_GAP)
+            {
+                continue;
+            }
+            du += u;
+            dv += v;
+            count++;
+            around[i / 3] |= wraps;
+            up[tile_of(up, i / 3)] = tile_of(up, j / 3);
+        }
+        to[i][0] = a->u + du / count; /* it is there itself */
+        to[i][1] = a->v + dv / count;
+        counts[i] = count;
+    }
+    memset(sheet, 0, sizeof(sheet[0]) * n);
+    for (i = 0; i < n; i++)
+    {
+        const Vtx *o = &verts[tiles[i]];
+        int t = tile_of(up, i);
+
+        for (k = 0; k < 3; k++)
+        {
+            if (sheet[t].count == 0 && k == 0)
+            {
+                sheet[t].u0 = sheet[t].u1 = o[k].u;
+                sheet[t].v0 = sheet[t].v1 = o[k].v;
+            }
+            if (o[k].u < sheet[t].u0) sheet[t].u0 = o[k].u;
+            if (o[k].u > sheet[t].u1) sheet[t].u1 = o[k].u;
+            if (o[k].v < sheet[t].v0) sheet[t].v0 = o[k].v;
+            if (o[k].v > sheet[t].v1) sheet[t].v1 = o[k].v;
+        }
+        sheet[t].count++;
+        sheet[t].around |= around[i];
+    }
+    for (i = 0; i < n; i++)
+    {
+        Vtx *o = &verts[tiles[i]];
+        int t = tile_of(up, i);
+        KeptTile *kt = kept_tile(o);
+
+        if (!kt->used)
+        {
+            kt->used = 1;
+            kt->u0 = sheet[t].u0;
+            kt->v0 = sheet[t].v0;
+            kt->u1 = sheet[t].u1;
+            kt->v1 = sheet[t].v1;
+        }
+        kt->around |= sheet[t].around;
+        kt->u0 = min(kt->u0, sheet[t].u0);
+        kt->v0 = min(kt->v0, sheet[t].v0);
+        kt->u1 = max(kt->u1, sheet[t].u1);
+        kt->v1 = max(kt->v1, sheet[t].v1);
+        for (k = 0; k < 3; k++)
+        {
+            if (counts[i * 3 + k] > kt->count[k])
+            {
+                kt->count[k] = counts[i * 3 + k];
+                kt->to[k][0] = to[i * 3 + k][0];
+                kt->to[k][1] = to[i * 3 + k][1];
+            }
+        }
+        if (kt->count[0] < 2 && kt->count[1] < 2 && kt->count[2] < 2)
+        {
+            continue; /* no tile next to it */
+        }
+        for (k = 0; k < 3; k++)
+        {
+            o[k].u = kt->to[k][0];
+            o[k].v = kt->to[k][1];
+            if (tile_round[i].w)
+            {
+                o[k].lim[0] = (int16_t)(kt->around ? tile_round[i].u : kt->u0);
+                o[k].lim[2] = (int16_t)(kt->around ? tile_round[i].u - tile_round[i].w : kt->u1);
+                continue; /* its rows go round anyway */
+            }
+            o[k].lim[0] = (int16_t)(kt->around ? -2 : kt->u0);
+            o[k].lim[1] = (int16_t)kt->v0;
+            o[k].lim[2] = (int16_t)(kt->around ? 257 : kt->u1);
+            o[k].lim[3] = (int16_t)kt->v1;
+        }
+    }
+}
+
 void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, const GpuVertex *c)
 {
     int64_t area = (int64_t)(b->x - a->x) * (c->y - a->y) - (int64_t)(b->y - a->y) * (c->x - a->x);
     int x0 = MIN3(a->x, b->x, c->x), x1 = MAX3(a->x, b->x, c->x) - 1;
     int y0 = MIN3(a->y, b->y, c->y), y1 = MAX3(a->y, b->y, c->y) - 1;
     int pass[2], blend[2], n, i;
+    int front = 1; /* no corner is behind the camera, or right at it */
 
     if (st->exact)
+    {
+        front = a->ez >= 1 && b->ez >= 1 && c->ez >= 1;
+    }
+    if (st->exact && !front)
+    {
+        if (a->ez <= 0 && b->ez <= 0 && c->ez <= 0)
+        {
+            return;
+        }
+        x0 = y0 = 0;
+        x1 = 1023;
+        y1 = psx_vram_h - 1;
+        area = 1;
+    }
+    else if (st->exact)
     {
         double fx0 = MIN3(a->ex, b->ex, c->ex), fx1 = MAX3(a->ex, b->ex, c->ex);
         double fy0 = MIN3(a->ey, b->ey, c->ey), fy1 = MAX3(a->ey, b->ey, c->ey);
@@ -962,10 +1725,17 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
     {
         return;
     }
-    EnterCriticalSection(&lock);
+    take_lock();
     if (st->textured)
     {
-        need_texels(st, MIN3(a->u, b->u, c->u), MAX3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->v, b->v, c->v));
+        int v0 = MIN3(a->v, b->v, c->v), v1 = MAX3(a->v, b->v, c->v);
+
+        if (st->scroll_h)
+        {
+            v0 = st->scroll_v;
+            v1 = v0 + st->scroll_h - 1;
+        }
+        need_texels(st, MIN3(a->u, b->u, c->u), MAX3(a->u, b->u, c->u), v0, v1);
     }
     mark_dirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
     n = passes(st, pass, blend);
@@ -991,11 +1761,32 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
                 o[k].x = in[k]->ex;
                 o[k].y = in[k]->ey;
                 o[k].z = in[k]->ez;
+                o[k].unit = in[k]->es;
+                o[k].plane = in[k]->plane;
+                o[k].ox = o[k].x;
+                o[k].oy = o[k].y;
+            }
+            depths += in[0]->es != 0;
+            if (st->semi)
+            {
+                add_layer(o);
+            }
+            else if (front)
+            {
+                add_solid(o);
             }
         }
-        set_limits(o, 3, MIN3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->u, b->u, c->u), MAX3(a->v, b->v, c->v));
+        set_limits(st, o, 3, MIN3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->u, b->u, c->u), MAX3(a->v, b->v, c->v));
+        if (psx_opt_filter && st->exact && st->textured && ntiles < TILES &&
+            (st->scroll_h ? st->scroll_u >= 0 : a->es == 0))
+        {
+            tile_round[ntiles].u = (short)st->scroll_u;
+            tile_round[ntiles].w = (short)(st->scroll_h ? st->scroll_w : 0);
+            tile_round[ntiles].h = (short)st->scroll_h;
+            tiles[ntiles++] = (int)(o - verts);
+        }
     }
-    LeaveCriticalSection(&lock);
+    give_lock();
 }
 
 static void quad(const GpuState *st, int blend, int pass, float x0, float y0, float x1, float y1, const GpuVertex *col,
@@ -1011,14 +1802,24 @@ static void quad(const GpuState *st, int blend, int pass, float x0, float y0, fl
     put(&o[3], w, x1, y0, col, u1, v0);
     put(&o[4], w, x1, y1, col, u1, v1);
     put(&o[5], w, x0, y1, col, u0, v1);
-    set_limits(o, 6, (int)u0, (int)v0, (int)u1, (int)v1);
+    set_limits(st, o, 6, (int)u0, (int)v0, (int)u1, (int)v1);
 }
 
 void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c)
 {
     int x0 = x, y0 = y, x1 = x + w - 1, y1 = y + h - 1;
     int pass[2], blend[2], n, i;
+    float fx = (float)x, fy = (float)y;
 
+    if (st->exact)
+    { /* at a whole pixel of ours, for all of the picture's to be as wide */
+        fx = floorf(c->ex * scale + 0.5f) / scale;
+        fy = floorf(c->ey * scale + 0.5f) / scale;
+        x0 = (int)floorf(fx);
+        y0 = (int)floorf(fy);
+        x1 = x0 + w;
+        y1 = y0 + h;
+    }
     if (w <= 0 || h <= 0 || !clip_box(st, &x0, &y0, &x1, &y1))
     {
         return;
@@ -1032,7 +1833,7 @@ void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c
     n = passes(st, pass, blend);
     for (i = 0; i < n; i++)
     {
-        quad(st, blend[i], pass[i], (float)x, (float)y, (float)(x + w), (float)(y + h), c, c->u, c->v,
+        quad(st, blend[i], pass[i], fx, fy, fx + w, fy + h, c, c->u, c->v,
              (float)(c->u + w), (float)(c->v + h));
     }
     LeaveCriticalSection(&lock);
@@ -1284,6 +2085,35 @@ static int make_back(void)
     return SUCCEEDED(hr);
 }
 
+/* Whether the swap chain says when the screen can take one more picture (Windows 8.1). Present waits
+ * for that by itself, but with the lock held, and the game cannot draw meanwhile. */
+#define SWAP_FLAGS (swap_room != NULL ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0)
+
+static void ask_for_room(void)
+{
+    IDXGISwapChain2 *swap2 = NULL;
+
+    if (SUCCEEDED(IDXGISwapChain1_QueryInterface(swap, &IID_IDXGISwapChain2, (void **)&swap2)))
+    {
+        if (SUCCEEDED(IDXGISwapChain2_SetMaximumFrameLatency(swap2, 2)))
+        {
+            swap_room = IDXGISwapChain2_GetFrameLatencyWaitableObject(swap2);
+        }
+        IDXGISwapChain2_Release(swap2);
+    }
+}
+
+static void release_swap(void)
+{
+    if (swap_room != NULL)
+    {
+        CloseHandle(swap_room);
+        swap_room = NULL;
+    }
+    IDXGISwapChain1_Release(swap);
+    swap = NULL;
+}
+
 static int make_swap(HWND hwnd, int w, int h)
 {
     static const DXGI_SWAP_EFFECT effects[] = {DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1293,7 +2123,7 @@ static int make_swap(HWND hwnd, int w, int h)
     IDXGIFactory2 *factory = NULL;
     DXGI_SWAP_CHAIN_DESC1 d;
     HRESULT hr = E_FAIL;
-    int i;
+    int i, flip, room = 0;
 
     if (FAILED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxdev)))
     {
@@ -1310,16 +2140,20 @@ static int make_swap(HWND hwnd, int w, int h)
         psx_log("d3d11: no DXGI 1.2 factory\n");
         return 0;
     }
-    for (i = 0; i < 3 && FAILED(hr); i++)
+    /* each effect with room asked for, then without; the last has no such thing */
+    for (i = 0; i < 5 && FAILED(hr); i++)
     {
+        flip = i < 4;
+        room = flip && !(i & 1);
         memset(&d, 0, sizeof(d));
         d.Width = w;
         d.Height = h;
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         d.SampleDesc.Count = 1;
         d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        d.BufferCount = effects[i] == DXGI_SWAP_EFFECT_DISCARD ? 1 : 2;
-        d.SwapEffect = effects[i];
+        d.BufferCount = !flip ? 1 : psx_fps60 || room ? 3 : 2;
+        d.SwapEffect = effects[i / 2];
+        d.Flags = room ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
         d.Scaling = DXGI_SCALING_STRETCH;
         hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &d, NULL, NULL, &swap);
     }
@@ -1328,10 +2162,15 @@ static int make_swap(HWND hwnd, int w, int h)
         IDXGIDevice1 *dxdev1 = NULL;
 
         IDXGIFactory2_MakeWindowAssociation(factory, hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
-        /* at most one frame queued for the screen, not three: less delay */
-        if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice1, (void **)&dxdev1)))
+        /* at most one frame queued for the screen, not three: less delay. With 60 a
+         * second one more, or each would often wait for the one before */
+        if (room)
         {
-            IDXGIDevice1_SetMaximumFrameLatency(dxdev1, 1);
+            ask_for_room();
+        }
+        else if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice1, (void **)&dxdev1)))
+        {
+            IDXGIDevice1_SetMaximumFrameLatency(dxdev1, psx_fps60 ? 2 : 1);
             IDXGIDevice1_Release(dxdev1);
         }
     }
@@ -1351,26 +2190,76 @@ static int make_swap(HWND hwnd, int w, int h)
     return 1;
 }
 
-/* BLASTO_HWSHOT=N: the window's picture at vblank N, as hwshot.bmp */
-static void save_back(void)
+/* BLASTO_HWSHOT=N: the window's picture at vblank N, as hwshot.bmp. N+K:
+ * and the K shown after it, as hwshot1.bmp... N+K/E: two in a row every E
+ * vblanks. They are written at the end, as that takes longer than a frame. */
+#define SHOTS 64
+static ID3D11Texture2D *shots[SHOTS];
+
+static void write_shot(int n)
 {
-    static int shot = -1;
-    ID3D11Texture2D *back = NULL, *copy = NULL;
+    ID3D11Texture2D *copy = shots[n];
     D3D11_TEXTURE2D_DESC d;
     D3D11_MAPPED_SUBRESOURCE m;
-    char path[MAX_PATH];
+    char path[MAX_PATH], number[12] = "";
+    BITMAPFILEHEADER fh;
+    BITMAPINFOHEADER ih;
     FILE *f;
+    UINT y;
 
-    if (shot < 0)
+    if (n > 0)
     {
-        shot = getenv("BLASTO_HWSHOT") != NULL ? atoi(getenv("BLASTO_HWSHOT")) : 0;
+        snprintf(number, sizeof(number), "%d", n);
     }
-    if (shot == 0 || psx_vblank_count < (uint32_t)shot)
+    snprintf(path, sizeof(path), "%shwshot%s.bmp", psx_base_dir(), number);
+    f = fopen(path, "wb");
+    if (f != NULL && SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &m)))
     {
-        return;
+        ID3D11Texture2D_GetDesc(copy, &d);
+        memset(&fh, 0, sizeof(fh));
+        memset(&ih, 0, sizeof(ih));
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(fh) + sizeof(ih);
+        fh.bfSize = fh.bfOffBits + d.Width * d.Height * 4;
+        ih.biSize = sizeof(ih);
+        ih.biWidth = d.Width;
+        ih.biHeight = -(LONG)d.Height;
+        ih.biPlanes = 1;
+        ih.biBitCount = 32;
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        for (y = 0; y < d.Height; y++)
+        {
+            fwrite((const uint8_t *)m.pData + y * m.RowPitch, 4, d.Width, f);
+        }
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)copy, 0);
     }
-    shot = 0;
-    if (FAILED(IDXGISwapChain1_GetBuffer(swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
+    if (f != NULL)
+    {
+        fclose(f);
+    }
+    ID3D11Texture2D_Release(copy);
+}
+
+static void save_back(void)
+{
+    static int first = -1, more, every, taken;
+    ID3D11Texture2D *back = NULL;
+    D3D11_TEXTURE2D_DESC d;
+    int i;
+
+    if (first < 0)
+    {
+        first = 0;
+        if (getenv("BLASTO_HWSHOT") != NULL)
+        {
+            sscanf(getenv("BLASTO_HWSHOT"), "%d+%d/%d", &first, &more, &every);
+            more = more >= SHOTS ? SHOTS - 1 : more;
+        }
+    }
+    if (first == 0 || psx_vblank_count < (uint32_t)first ||
+        (every != 0 && taken % 2 == 0 && psx_vblank_count < (uint32_t)(first + taken / 2 * every)) ||
+        FAILED(IDXGISwapChain1_GetBuffer(swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
     {
         return;
     }
@@ -1379,42 +2268,21 @@ static void save_back(void)
     d.BindFlags = 0;
     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     d.MiscFlags = 0;
-    if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &d, NULL, &copy)))
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &d, NULL, &shots[taken])))
     {
-        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)copy, (ID3D11Resource *)back);
-        snprintf(path, sizeof(path), "%shwshot.bmp", psx_base_dir());
-        f = fopen(path, "wb");
-        if (f != NULL && SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &m)))
-        {
-            BITMAPFILEHEADER fh;
-            BITMAPINFOHEADER ih;
-            UINT y;
-
-            memset(&fh, 0, sizeof(fh));
-            memset(&ih, 0, sizeof(ih));
-            fh.bfType = 0x4D42;
-            fh.bfOffBits = sizeof(fh) + sizeof(ih);
-            fh.bfSize = fh.bfOffBits + d.Width * d.Height * 4;
-            ih.biSize = sizeof(ih);
-            ih.biWidth = d.Width;
-            ih.biHeight = -(LONG)d.Height;
-            ih.biPlanes = 1;
-            ih.biBitCount = 32;
-            fwrite(&fh, sizeof(fh), 1, f);
-            fwrite(&ih, sizeof(ih), 1, f);
-            for (y = 0; y < d.Height; y++)
-            {
-                fwrite((const uint8_t *)m.pData + y * m.RowPitch, 4, d.Width, f);
-            }
-            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)copy, 0);
-        }
-        if (f != NULL)
-        {
-            fclose(f);
-        }
-        ID3D11Texture2D_Release(copy);
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)shots[taken], (ID3D11Resource *)back);
+        psx_log("shot %d at %.1f ms\n", taken, psx_time() * 1000);
+        taken++;
     }
     ID3D11Texture2D_Release(back);
+    if (more-- == 0)
+    {
+        for (i = 0; i < taken; i++)
+        {
+            write_shot(i);
+        }
+        first = 0;
+    }
 }
 
 void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
@@ -1430,13 +2298,24 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
     }
     cw = rc.right;
     ch = rc.bottom;
+    if (swap != NULL && swap_hwnd == hwnd && swap_room != NULL && psx_opt_vsync)
+    {
+        static int late;
+
+        /* The queue is full after the game or the screen was held up, and at 60 a second on both sides it would
+         * stay so. This picture is left out instead. Not many in a row, if Windows should not say when. */
+        if (WaitForSingleObject(swap_room, 0) != WAIT_OBJECT_0 && ++late < 8)
+        {
+            return;
+        }
+        late = 0;
+    }
     EnterCriticalSection(&lock);
     flush();
     if (swap != NULL && swap_hwnd != hwnd)
     {
         release_back();
-        IDXGISwapChain1_Release(swap);
-        swap = NULL;
+        release_swap();
     }
     if (swap == NULL)
     {
@@ -1449,7 +2328,7 @@ void d3d_present(void *window, int on, int x, int y, int w, int h, int rgb24)
     else if (cw != swap_w || ch != swap_h)
     {
         release_back();
-        if (FAILED(IDXGISwapChain1_ResizeBuffers(swap, 0, cw, ch, DXGI_FORMAT_UNKNOWN, 0)) || !make_back())
+        if (FAILED(IDXGISwapChain1_ResizeBuffers(swap, 0, cw, ch, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS)) || !make_back())
         {
             LeaveCriticalSection(&lock);
             return;

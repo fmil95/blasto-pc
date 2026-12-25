@@ -3,16 +3,23 @@
  * blasto.exe.
  *
  * blasto.ini keys written here (the game reads them in platform.c):
- *   disc=PATH of the Blasto (USA) .bin or .cue, asked for when it is not found
+ *   disc=PATH of the Blasto (USA) .cue or .bin, or of a folder with it: the disk
+ *     folder next to the launcher at first (../psx/disc.c). Asked for when it is not found
  *   display=windowed | fullscreen | borderless | horplus: borderless, and the levels show
  *           more at the sides to fill a screen wider than 4:3
  *   resolution=WIDTHxHEIGHT@HZ
  *   renderer=software | hardware
  *   scaling=nearest | bilinear: how the picture is scaled to the window
  *   filter=off | bilinear: texture filtering (hardware renderer)
- *   stable_geometry=0 | 1: exact vertices and perspective textures (hardware renderer)
+ *   stable_geometry=0 | 1: exact vertices, perspective textures and hidden surfaces (hardware
+ *     renderer)
+ *   fps_limit=30 | 60: with 60, a picture between each two of the game's
  *   antialias=0 | 2 | 4 | 8: samples a pixel (hardware renderer)
+ *   pillarbox=0 | 1: keep the picture's shape, with black at the sides
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
+ *   skip_intros=0 | 1 | 2: start with the intros, at the main menu, or in a game
+ *   episode=N: that game's episode, by the game's number; -1 for the beginning
+ * and those of the controls (controls.c, ../psx/binds.c).
  * Every other line of the file is kept as it is.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -23,6 +30,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../psx/binds.h"
+#include "../psx/disc.h"
+#include "controls.h"
+#include "update.h"
+
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' "  \
                         "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' " \
                         "language='*'\"")
@@ -32,6 +44,7 @@ enum
 {
     ID_DISPLAY = 100,
     ID_RESOLUTION,
+    ID_FPS,
     ID_SCALING,
     ID_RENDERER,
     ID_SCALE,
@@ -41,24 +54,28 @@ enum
     ID_FILTER,
     ID_ANTIALIAS,
     ID_STABLE,
+    ID_KEYS,
+    ID_JOYSTICK,
     ID_SKIP,
     ID_EPISODE,
-    ID_PLAY,
-    ID_QUIT
+    ID_UPDATE,
+    ID_PLAY
 };
 
-static const char *const display_keys[] = {"fullscreen", "windowed", "borderless", "horplus"};
-static const char *const display_names[] = {"Fullscreen", "Windowed", "Borderless", "Hor+ (widescreen)"};
+static const char *const display_keys[] = {"fullscreen", "horplus", "borderless", "windowed"};
+static const char *const display_names[] = {"Fullscreen", "Hor+", "Borderless", "Windowed"};
 #define DISPLAYS 4
 static const char *const renderer_keys[] = {"software", "hardware"};
-static const char *const renderer_names[] = {"Software", "Hardware (Direct3D 11)"};
+static const char *const renderer_names[] = {"Software", "Direct3D 11"};
 static const char *const scaling_keys[] = {"nearest", "bilinear"};
 static const char *const scaling_names[] = {"Nearest", "Bilinear"};
 static const char *const filter_keys[] = {"off", "bilinear"};
 static const char *const filter_names[] = {"Off", "Bilinear"};
 static const char *const antialias_keys[] = {"0", "2", "4", "8"};
 static const char *const antialias_names[] = {"Off", "x2", "x4", "x8"};
+static const char *const skip_keys[] = {"0", "1", "2"};
 static const char *const skip_names[] = {"Don't Skip", "Skip to Menu", "Skip to Game"};
+#define SKIP_TO_GAME 2
 /* The episodes a game can start in (the Game Ports' list, in the order they
  * are played), with the game's own number for each and its title card. */
 static const struct
@@ -83,7 +100,9 @@ static const struct
 };
 #define EPISODES ((int)(sizeof(episodes) / sizeof(episodes[0])))
 static const char *const scale_keys[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8"};
-static const char *const scale_names[] = {"Auto (from the resolution)", "Native (1x)", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+static const char *const fps_names[] = {"30 FPS", "60 FPS"};
+static const char *const fps_keys[] = {"30", "60"};
+static const char *const scale_names[] = {"Auto", "1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
 
 typedef struct Mode
 {
@@ -95,10 +114,16 @@ static int mode_count;
 
 static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
-static HWND display_box, resolution_box, renderer_box, scale_box;
+#define DEFAULT_DISPLAY 3 /* Windowed */
+#define TITLE "Blasto"
+
+static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
 static HWND pillarbox_check, dither_check, vsync_check, stable_check;
-static HWND scaling_box, filter_box, antialias_box;
 static HWND skip_box, episode_box;
+static HWND version_text, update_button, play_button;
+static int starting; /* the game was started and its window is not there yet */
+static int updating; /* 1: looking for an update, 2: installing it */
+static HWND scaling_box, filter_box, antialias_box;
 static HFONT ui_font;
 static int dpi = 96;
 
@@ -202,6 +227,11 @@ static const char *picked(HWND box, const char *const *keys)
     return keys[i < 0 ? 0 : i];
 }
 
+static int skip_to_game(void)
+{
+    return SendMessageA(skip_box, CB_GETCURSEL, 0, 0) == SKIP_TO_GAME;
+}
+
 static int ini_save(const char *disc, const char *display, const char *resolution, const char *renderer,
                     const char *scale_key)
 {
@@ -218,9 +248,11 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             if (strncmp(line, "disc=", 5) == 0 || strncmp(line, "display=", 8) == 0 || strncmp(line, "resolution=", 11) == 0 ||
                 strncmp(line, "renderer=", 9) == 0 || strncmp(line, "scale=", 6) == 0 ||
                 strncmp(line, "pillarbox=", 10) == 0 || strncmp(line, "dither=", 7) == 0 ||
-                strncmp(line, "vsync=", 6) == 0 || strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
+                strncmp(line, "vsync=", 6) == 0 ||
                 strncmp(line, "scaling=", 8) == 0 || strncmp(line, "filter=", 7) == 0 ||
-                strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0)
+                strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0 ||
+                strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
+                strncmp(line, "fps_limit=", 10) == 0)
             {
                 continue;
             }
@@ -252,11 +284,13 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             resolution, renderer, scale_key, checked(pillarbox_check), checked(dither_check), checked(vsync_check));
     fprintf(f, "scaling=%s\nfilter=%s\nantialias=%s\nstable_geometry=%d\n", picked(scaling_box, scaling_keys), picked(filter_box, filter_keys),
             picked(antialias_box, antialias_keys), checked(stable_check));
+    fprintf(f, "fps_limit=%s\n", picked(fps_box, fps_keys));
+    fprintf(f, "skip_intros=%s\n", picked(skip_box, skip_keys));
     {
-        int skip = (int)SendMessageA(skip_box, CB_GETCURSEL, 0, 0);
         int e = (int)SendMessageA(episode_box, CB_GETCURSEL, 0, 0);
-        fprintf(f, "skip_intros=%d\n", skip < 0 ? 0 : skip);
-        fprintf(f, "episode=%d\n", e > 0 && e < EPISODES ? episodes[e].id : -1);
+
+        /* only a game that skips the menus starts in an episode */
+        fprintf(f, "episode=%d\n", skip_to_game() && e > 0 && e < EPISODES ? episodes[e].id : -1);
     }
     fclose(f);
     return 1;
@@ -278,8 +312,9 @@ static int find_key(const char *const *keys, int n, const char *value, int fallb
     return fallback;
 }
 
-/* Fills a dropdown and selects the value blasto.ini has for `key`, else the first. */
-static void fill_box(HWND box, const char *const *names, const char *const *keys, int n, const char *key)
+/* Fills a dropdown and selects the value blasto.ini has for `key`, else `fallback`.
+ * What is not in the file has the same value in the game (platform.c). */
+static void fill_box(HWND box, const char *const *names, const char *const *keys, int n, const char *key, const char *fallback)
 {
     char value[64];
     int i;
@@ -289,11 +324,12 @@ static void fill_box(HWND box, const char *const *names, const char *const *keys
         SendMessageA(box, CB_ADDSTRING, 0, (LPARAM)names[i]);
     }
     ini_get(key, value, sizeof(value));
-    SendMessageA(box, CB_SETCURSEL, find_key(keys, n, value, 0), 0);
+    SendMessageA(box, CB_SETCURSEL, find_key(keys, n, value, find_key(keys, n, fallback, 0)), 0);
 }
 
 static void update_enabled(void)
 {
+    EnableWindow(episode_box, skip_to_game()); /* the menus start at the beginning */
     /* the software renderer draws at the PS1's own resolution */
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     EnableWindow(filter_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
@@ -301,8 +337,6 @@ static void update_enabled(void)
     EnableWindow(antialias_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* the software renderer paints through GDI, which cannot wait for the refresh */
     EnableWindow(vsync_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
-    /* starting in an episode skips the front end, intros and all */
-    EnableWindow(skip_box, SendMessageA(episode_box, CB_GETCURSEL, 0, 0) <= 0);
 }
 
 static void fill_controls(void)
@@ -317,7 +351,7 @@ static void fill_controls(void)
         SendMessageA(display_box, CB_ADDSTRING, 0, (LPARAM)display_names[i]);
     }
     ini_get("display", value, sizeof(value));
-    SendMessageA(display_box, CB_SETCURSEL, find_key(display_keys, DISPLAYS, value, 1), 0);
+    SendMessageA(display_box, CB_SETCURSEL, find_key(display_keys, DISPLAYS, value, DEFAULT_DISPLAY), 0);
 
     memset(&cur, 0, sizeof(cur));
     cur.dmSize = sizeof(cur);
@@ -326,6 +360,14 @@ static void fill_controls(void)
         want.w = cur.dmPelsWidth;
         want.h = cur.dmPelsHeight;
         want.hz = cur.dmDisplayFrequency;
+        /* 60 pictures a second are uneven at a rate like 75 Hz (59 is 59.94) */
+        for (i = 0; i < mode_count && want.hz % 60 != 0 && want.hz % 60 != 59; i++)
+        {
+            if (modes[i].w == want.w && modes[i].h == want.h && modes[i].hz == 60)
+            {
+                want.hz = 60;
+            }
+        }
     }
     ini_get("resolution", value, sizeof(value));
     if (value[0] != 0)
@@ -367,14 +409,15 @@ static void fill_controls(void)
     ini_get("scale", value, sizeof(value));
     SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 4), 0); /* default: 4x */
 
-    fill_box(scaling_box, scaling_names, scaling_keys, 2, "scaling");
-    fill_box(filter_box, filter_names, filter_keys, 2, "filter");
-    fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias");
+    fill_box(fps_box, fps_names, fps_keys, 2, "fps_limit", "60");
+    fill_box(scaling_box, scaling_names, scaling_keys, 2, "scaling", "nearest");
+    fill_box(filter_box, filter_names, filter_keys, 2, "filter", "off");
+    fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias", "0");
 
     ini_get("stable_geometry", value, sizeof(value));
     SendMessageA(stable_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
 
-    /* all three on unless blasto.ini says 0 */
+    /* these three on unless blasto.ini says 0 */
     ini_get("pillarbox", value, sizeof(value));
     SendMessageA(pillarbox_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
     ini_get("dither", value, sizeof(value));
@@ -382,19 +425,11 @@ static void fill_controls(void)
     ini_get("vsync", value, sizeof(value));
     SendMessageA(vsync_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
 
-    for (i = 0; i < 3; i++)
-    {
-        SendMessageA(skip_box, CB_ADDSTRING, 0, (LPARAM)skip_names[i]);
-    }
-    ini_get("skip_intros", value, sizeof(value));
-    i = atoi(value);
-    SendMessageA(skip_box, CB_SETCURSEL, i >= 0 && i < 3 ? i : 0, 0); /* default: don't skip */
-
+    fill_box(skip_box, skip_names, skip_keys, 3, "skip_intros", "0");
     for (i = 0; i < EPISODES; i++)
     {
         SendMessageA(episode_box, CB_ADDSTRING, 0, (LPARAM)episodes[i].name);
     }
-    SendMessageA(episode_box, CB_SETDROPPEDWIDTH, scale(400), 0);
     ini_get("episode", value, sizeof(value));
     sel = 0; /* default: from the beginning */
     for (i = 1; i < EPISODES; i++)
@@ -405,69 +440,25 @@ static void fill_controls(void)
         }
     }
     SendMessageA(episode_box, CB_SETCURSEL, sel, 0);
+    if (sel > 0)
+    {
+        SendMessageA(skip_box, CB_SETCURSEL, SKIP_TO_GAME, 0); /* it did, whatever skip_intros= says */
+    }
     update_enabled();
 }
 
 /* ---- disc image -------------------------------------------------------------- */
 
-/* Whether the disc image exists; a relative path is taken from the game's folder, as the game does. */
-static int disc_found(const char *disc)
-{
-    char path[MAX_PATH];
-    char name[MAX_PATH];
-    size_t n;
-    DWORD a;
-
-    /* quotes around the path are allowed, as in the game */
-    while (*disc == ' ' || *disc == '"')
-    {
-        disc++;
-    }
-    snprintf(name, sizeof(name), "%s", disc);
-    n = strlen(name);
-    while (n > 0 && (name[n - 1] == '"' || name[n - 1] == ' '))
-    {
-        name[--n] = 0;
-    }
-    disc = name;
-    if (disc[0] == 0)
-    {
-        return 0;
-    }
-    if (disc[0] == '\\' || disc[0] == '/' || (disc[0] != 0 && disc[1] == ':'))
-    {
-        snprintf(path, sizeof(path), "%s", disc);
-    }
-    else
-    {
-        snprintf(path, sizeof(path), "%s%s", exe_dir, disc);
-    }
-    a = GetFileAttributesA(path);
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 /* Says the disc image was not found and lets the player pick it. 0 if they gave up. */
 static int ask_for_disc(HWND hwnd, char *disc, int size)
 {
-    char msg[MAX_PATH + 512];
     OPENFILENAMEA ofn;
     char file[MAX_PATH];
 
-    if (disc[0] == 0)
-    {
-        snprintf(msg, sizeof(msg),
-                 "Blasto needs an image of your own Blasto (USA) PlayStation disc, as a .bin or .cue file.\n\n"
-                 "Choose OK to look for it.");
-    }
-    else
-    {
-        snprintf(msg, sizeof(msg),
-                 "The disc image was not found:\n\n%s\n\n"
-                 "Blasto needs an image of your own Blasto (USA) PlayStation disc, as a .bin or .cue file.\n\n"
-                 "Choose OK to look for it.",
-                 disc);
-    }
-    if (MessageBoxA(hwnd, msg, "Blasto", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
+    if (MessageBoxA(hwnd,
+                    "Game data not found. Move the disc image of your Blasto (USA) to the disk folder, or choose OK to set it to a "
+                    "specific path on your machine.",
+                    TITLE, MB_ICONWARNING | MB_OKCANCEL) != IDOK)
     {
         return 0;
     }
@@ -475,7 +466,7 @@ static int ask_for_disc(HWND hwnd, char *disc, int size)
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = "Blasto disc image (*.bin, *.cue)\0*.bin;*.cue\0All files (*.*)\0*.*\0";
+    ofn.lpstrFilter = "PlayStation disc image (*.cue, *.bin)\0*.cue;*.bin\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = sizeof(file);
     ofn.lpstrTitle = "Find your Blasto (USA) disc image";
@@ -488,13 +479,20 @@ static int ask_for_disc(HWND hwnd, char *disc, int size)
     return 1;
 }
 
-static void play(HWND hwnd)
+/* disc= in blasto.ini, the disk folder when there is none. */
+static void disc_setting(char *disc, int size)
 {
-    char disc[MAX_PATH];
+    ini_get("disc", disc, size);
+    if (disc[0] == 0)
+    {
+        snprintf(disc, size, "%s", DISC_FOLDER);
+    }
+}
+
+/* Writes what the window has to blasto.ini. */
+static int save_settings(HWND hwnd, const char *disc)
+{
     char resolution[64];
-    char exe[MAX_PATH];
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
     int d = (int)SendMessageA(display_box, CB_GETCURSEL, 0, 0);
     int m = (int)SendMessageA(resolution_box, CB_GETCURSEL, 0, 0);
     int r = (int)SendMessageA(renderer_box, CB_GETCURSEL, 0, 0);
@@ -506,7 +504,7 @@ static void play(HWND hwnd)
     }
     if (s < 0)
     {
-        s = 4;
+        s = 0;
     }
 
     if (m < 0 || m >= mode_count)
@@ -521,14 +519,31 @@ static void play(HWND hwnd)
     {
         strcpy(resolution, "960x720@60");
     }
-    ini_get("disc", disc, sizeof(disc));
-    if (!disc_found(disc) && !ask_for_disc(hwnd, disc, sizeof(disc)))
+    if (!ini_save(disc, display_keys[d < 0 ? DEFAULT_DISPLAY : d], resolution, renderer_keys[r < 0 ? 0 : r], scale_keys[s < 0 ? 0 : s]))
     {
-        return;
+        MessageBoxA(hwnd, "Could not write blasto.ini.", TITLE, MB_ICONERROR | MB_OK);
+        return 0;
     }
-    if (!ini_save(disc, display_keys[d < 0 ? 1 : d], resolution, renderer_keys[r < 0 ? 0 : r], scale_keys[s < 0 ? 0 : s]))
+    return 1;
+}
+
+static void play(HWND hwnd)
+{
+    char disc[MAX_PATH];
+    char exe[MAX_PATH];
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+
+    disc_setting(disc, sizeof(disc));
+    while (!disc_find(exe_dir, disc, exe, sizeof(exe)))
     {
-        MessageBoxA(hwnd, "Could not write blasto.ini.", "Blasto", MB_ICONERROR | MB_OK);
+        if (!ask_for_disc(hwnd, disc, sizeof(disc)))
+        {
+            return;
+        }
+    }
+    if (!save_settings(hwnd, disc))
+    {
         return;
     }
     snprintf(exe, sizeof(exe), "%sblasto.exe", exe_dir);
@@ -536,7 +551,7 @@ static void play(HWND hwnd)
     si.cb = sizeof(si);
     if (!CreateProcessA(exe, NULL, NULL, NULL, FALSE, 0, NULL, exe_dir, &si, &pi))
     {
-        MessageBoxA(hwnd, "Could not start blasto.exe.", "Blasto", MB_ICONERROR | MB_OK);
+        MessageBoxA(hwnd, "Could not start blasto.exe.", TITLE, MB_ICONERROR | MB_OK);
         return;
     }
     /* Stay up, and so in the foreground, until the game's window exists:
@@ -546,6 +561,7 @@ static void play(HWND hwnd)
      * the display mode takes a while), so keys went there: Enter in the
      * Explorer window the launcher was started from ran it again. */
     AllowSetForegroundWindow(pi.dwProcessId);
+    starting = 1;
     {
         /* messages keep flowing meanwhile: the game's display mode change
          * waits for every window to take its WM_DISPLAYCHANGE */
@@ -573,7 +589,68 @@ static void play(HWND hwnd)
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    starting = 0;
     DestroyWindow(hwnd);
+}
+
+/* ---- updates ------------------------------------------------------------------- */
+
+static void set_updating(int to)
+{
+    updating = to;
+    EnableWindow(update_button, to == 0);
+    EnableWindow(play_button, to == 0);
+    SetWindowTextA(update_button, to == 0 ? "Update" : to == 1 ? "Checking..." : "0%");
+}
+
+/* How the update goes (update.h). */
+static void on_update(HWND hwnd, int what, int percent)
+{
+    char text[512];
+    char disc[MAX_PATH];
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+
+    switch (what)
+    {
+        case UPDATE_CURRENT:
+            MessageBoxA(hwnd, "You are already up to date.", TITLE, MB_ICONINFORMATION | MB_OK);
+            break;
+        case UPDATE_FOUND:
+            if (MessageBoxA(hwnd, "There is a new version of the game available. Download?", TITLE, MB_ICONQUESTION | MB_YESNO) == IDYES)
+            {
+                set_updating(2);
+                update_install(hwnd, exe_dir);
+                return;
+            }
+            break;
+        case UPDATE_PROGRESS:
+            snprintf(text, sizeof(text), "%d%%", percent);
+            SetWindowTextA(update_button, text);
+            return;
+        case UPDATE_DONE:
+            disc_setting(disc, sizeof(disc));
+            save_settings(hwnd, disc);
+            snprintf(text, sizeof(text), "%slauncher.exe", exe_dir);
+            memset(&si, 0, sizeof(si));
+            si.cb = sizeof(si);
+            if (CreateProcessA(text, NULL, NULL, NULL, FALSE, 0, NULL, exe_dir, &si, &pi))
+            {
+                AllowSetForegroundWindow(pi.dwProcessId);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            else
+            {
+                MessageBoxA(hwnd, "The update is installed. Start the launcher again.", TITLE, MB_ICONINFORMATION | MB_OK);
+            }
+            DestroyWindow(hwnd);
+            return;
+        case UPDATE_FAILED:
+            MessageBoxA(hwnd, update_error(), TITLE, MB_ICONERROR | MB_OK);
+            break;
+    }
+    set_updating(0);
 }
 
 static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id)
@@ -584,48 +661,58 @@ static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int
     return c;
 }
 
+#define WIDTH   500
+#define HEIGHT  562
+#define GROUP_W (WIDTH - 24)
+
 static void create_controls(HWND hwnd)
 {
     const DWORD combo = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
-    const int lx = 24, cx = 120, cw = 220, row = 34;
+    const int lx = 24, cx = 120, cw = 356, row = 34;
     int y = 40;
 
-    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, 352, 332, 0);
+    add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, GROUP_W, 340, 0);
+    add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
+    renderer_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_RENDERER);
+    y += row;
     add(hwnd, "STATIC", "Display", SS_LEFT, lx, y + 4, 90, 20, 0);
     display_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_DISPLAY);
     y += row;
     add(hwnd, "STATIC", "Resolution", SS_LEFT, lx, y + 4, 90, 20, 0);
     resolution_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 400, ID_RESOLUTION);
     y += row;
+    add(hwnd, "STATIC", "FPS Limit", SS_LEFT, lx, y + 4, 90, 20, 0);
+    fps_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_FPS);
+    y += row;
     add(hwnd, "STATIC", "Scaling", SS_LEFT, lx, y + 4, 90, 20, 0);
     scaling_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_SCALING);
     y += row;
-    add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
-    renderer_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_RENDERER);
-    y += row;
-    add(hwnd, "STATIC", "Internal res.", SS_LEFT, lx, y + 4, 90, 20, 0);
+    add(hwnd, "STATIC", "Internal Reso", SS_LEFT, lx, y + 4, 90, 20, 0);
     scale_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 300, ID_SCALE);
-    y += row;
-    pillarbox_check = add(hwnd, "BUTTON", "Pillarboxing", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 100, 20, ID_PILLARBOX);
-    dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 136, y + 2, 100, 20, ID_DITHER);
-    vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 248, y + 2, 100, 20, ID_VSYNC);
-    y += 26;
-    stable_check = add(hwnd, "BUTTON", "Stable Geometry", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 200, 20, ID_STABLE);
     y += row;
     add(hwnd, "STATIC", "Filtering", SS_LEFT, lx, y + 4, 90, 20, 0);
     filter_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_FILTER);
     y += row;
     add(hwnd, "STATIC", "Antialiasing", SS_LEFT, lx, y + 4, 90, 20, 0);
     antialias_box = add(hwnd, "COMBOBOX", "", combo, cx, y, cw, 200, ID_ANTIALIAS);
+    y += row;
+    stable_check = add(hwnd, "BUTTON", "Stable 3D", BS_AUTOCHECKBOX | WS_TABSTOP, lx, y + 2, 100, 20, ID_STABLE);
+    vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 140, y + 2, 90, 20, ID_VSYNC);
+    dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 256, y + 2, 100, 20, ID_DITHER);
+    pillarbox_check = add(hwnd, "BUTTON", "Pillarboxing", BS_AUTOCHECKBOX | WS_TABSTOP, 372, y + 2, 104, 20, ID_PILLARBOX);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 352, 352, 98, 0);
-    add(hwnd, "STATIC", "Skip intros", SS_LEFT, lx, 382, 90, 20, 0);
-    skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 378, cw, 200, ID_SKIP);
-    add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 416, 90, 20, 0);
-    episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 412, cw, 400, ID_EPISODE);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 140, 0);
+    add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
+    add(hwnd, "BUTTON", "Keyboard and Mouse", BS_PUSHBUTTON | WS_TABSTOP, cx, 385, 174, 25, ID_KEYS);
+    add(hwnd, "BUTTON", "Joystick", BS_PUSHBUTTON | WS_TABSTOP, cx + 182, 385, 174, 25, ID_JOYSTICK);
+    add(hwnd, "STATIC", "Skip Intros", SS_LEFT, lx, 424, 90, 20, 0);
+    skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 420, cw, 200, ID_SKIP);
+    add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 458, 90, 20, 0);
+    episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 454, cw, 340, ID_EPISODE);
 
-    add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 464, 90, 28, ID_PLAY);
-    add(hwnd, "BUTTON", "Quit", BS_PUSHBUTTON | WS_TABSTOP, 274, 464, 90, 28, ID_QUIT);
+    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 524, 200, 18, 0);
+    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 518, 90, 28, ID_UPDATE);
+    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 518, 90, 28, ID_PLAY);
     fill_controls();
 }
 
@@ -636,29 +723,57 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CREATE:
             create_controls(hwnd);
             return 0;
+        case WM_CLOSE:
+            if (starting || updating == 2)
+            {
+                return 0; /* it closes by itself */
+            }
+            break;
         case WM_COMMAND:
+            if (starting)
+            {
+                return 0; /* the second click of a double one started a second game */
+            }
+            if (updating && HIWORD(wp) == BN_CLICKED && !(LOWORD(wp) == IDCANCEL && updating == 1))
+            {
+                return 0;
+            }
             switch (LOWORD(wp))
             {
                 case ID_DISPLAY:
                 case ID_RENDERER:
-                case ID_EPISODE:
+                case ID_SKIP:
                     if (HIWORD(wp) == CBN_SELCHANGE)
                     {
                         update_enabled();
                     }
                     break;
+                case ID_KEYS:
+                case ID_JOYSTICK:
+                    controls_window(hwnd, LOWORD(wp) == ID_KEYS ? DEV_KEYS : DEV_JOY, ini_path, ui_font, dpi);
+                    break;
+                case ID_UPDATE:
+                    set_updating(1);
+                    update_check(hwnd);
+                    break;
                 case ID_PLAY:
                 case IDOK:
                     play(hwnd);
                     break;
-                case ID_QUIT:
-                case IDCANCEL:
+                case IDCANCEL: /* Escape */
                     DestroyWindow(hwnd);
                     break;
             }
             return 0;
+        case WM_UPDATE:
+            on_update(hwnd, (int)wp, (int)lp);
+            return 0;
         case WM_CTLCOLORSTATIC:
             SetBkMode((HDC)wp, TRANSPARENT);
+            if ((HWND)lp == version_text)
+            {
+                SetTextColor((HDC)wp, GetSysColor(COLOR_GRAYTEXT));
+            }
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -709,10 +824,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = "BlastoLauncher";
     RegisterClassA(&wc);
 
-    SetRect(&rc, 0, 0, scale(376), scale(506));
+    SetRect(&rc, 0, 0, scale(WIDTH), scale(HEIGHT));
     AdjustWindowRect(&rc, style, FALSE);
-    hwnd = CreateWindowA("BlastoLauncher", "Blasto", style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+    hwnd = CreateWindowA("BlastoLauncher", TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                          rc.bottom - rc.top, NULL, NULL, inst, NULL);
+    update_clean(exe_dir);
+    disc_make_folder(exe_dir);
     ShowWindow(hwnd, show);
 
     while (GetMessageA(&msg, NULL, 0, 0) > 0)
@@ -723,5 +840,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
             DispatchMessageA(&msg);
         }
     }
+    update_clean(exe_dir); /* the launcher before this one may still have been closing */
     return 0;
 }

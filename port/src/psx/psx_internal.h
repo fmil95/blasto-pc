@@ -74,6 +74,21 @@ void psx_etc_vblank(void); /* runs the VSync callbacks */
 void psx_pad_vblank(void); /* fills the InitPAD buffers */
 void psx_snd_vblank(void); /* sequencer tick */
 
+/* nullread.c: tolerates accesses through null pointers by code in lo..hi */
+int psx_exact_middle_word(const void *p, uint32_t word, PsxExact *e, uint32_t *middle);
+uint32_t psx_gte_middle_word(float x, float y, float z);
+void psx_gte_middle(const double to_middle[3][3]); /* followed by the translation; NULL: none */
+void psx_gte_middle_changed(void);
+int psx_gte_seen(float z); /* is this depth past the limit of the division? */
+const double *psx_tween_find(const int16_t rt[3][3], const int32_t tr[3]);
+int psx_tween_ready(void);
+void psx_tween_step(void);
+#define PSX_MIDDLE_Y (psx_wide_w != 0 ? 1024 : 512) /* where in VRAM the halfway picture is */
+int psx_gpu_show_middle(void); /* hardware thread: is it time to? */
+extern volatile long psx_ticks; /* vertical blanks, as they come */
+void psx_null_reads_init(uintptr_t lo, uintptr_t hi);
+const char *psx_overlay_name(void); /* the running overlay's */
+
 /* Reset between overlays (RunExecutable). */
 void psx_etc_reset(void);
 void psx_cd_reset(void);
@@ -91,6 +106,8 @@ typedef struct
     uint8_t r, g, b;
     uint8_t u, v;
     float ex, ey, ez; /* exact position and depth, when GpuState.exact */
+    float es;         /* what of the depth is a unit of the level's, 0: nothing hides it, or negative: whatever is nearer does */
+    float plane;      /* how far the camera is from the polygon's plane, in units, or 0: what is only a little behind can be on top */
 } GpuVertex;
 
 typedef struct
@@ -106,7 +123,10 @@ typedef struct
     int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y; /* texture window, in pixels */
     int dither;
     int set_mask, check_mask;
-    int exact; /* polygons: the vertices have their exact position */
+    int exact; /* polygons and rectangles: the vertices have their exact position */
+    int scroll_h, scroll_v; /* polygons: the texture goes round in this many rows of the page (0: it does not), from this one */
+    float scroll_back;      /* and is drawn this many rows back */
+    int scroll_u, scroll_w; /* its columns there, in texels */
 } GpuState;
 
 /* hardware: try the Direct3D 11 backend, drawing VRAM at `scale` times its
@@ -119,22 +139,28 @@ int render_init(int hardware, int scale);
 #define PSX_WIDE_BASE 512 /* the width that fills 4:3 */
 extern int psx_wide_w;
 extern int psx_vram_h;     /* lines of VRAM: 512, or more for the wide buffers */
-extern int psx_vram_ymask; /* what a line number wraps at: 511 or 1023 */
-#define VRAM_MAX_H 1024
+extern int psx_vram_ymask; /* what a line number wraps at: 511, 1023 or 2047 */
+#define VRAM_MAX_H 2048
 
 /* blasto.ini video options (platform.c) */
 extern int psx_opt_pillarbox; /* pillarbox=: 1 keeps 4:3 with bars, 0 stretches to the window */
 extern int psx_opt_dither;    /* dither=: 0 turns off the PS1's dithering of shaded polygons */
 extern int psx_opt_bilinear;  /* scaling=: 1 (bilinear) smooths the picture as it is scaled to the window */
 extern int psx_opt_filter;    /* filter=: 1 (bilinear) smooths textures (hardware renderer) */
-extern int psx_exact_on;      /* stable_geometry=: 1 draws polygons from exact positions, with their depth (exact.c) */
+double psx_exact_plane(const PsxExact *a, const PsxExact *b, const PsxExact *c); /* gte.c */
+extern int psx_exact_on;      /* the exact positions of vertices are kept, with their depth (exact.c) */
+extern int psx_fps60;         /* fps_limit=60: pictures between the game's steps (tween.c) */
+extern int psx_exact_draw;    /* stable_geometry=: 1 draws polygons from them */
+void psx_exact_init(const void *base, uint32_t size);
 void psx_exact_frame(void);
+void psx_exact_soon(const void *p); /* the packet there is to be decoded next */
 extern int psx_opt_antialias; /* antialias=: 0, 2, 4 or 8 samples a pixel (hardware renderer) */
 extern int psx_opt_vsync;     /* vsync=: 1 waits for the monitor's refresh (hardware renderer) */
 /* Where in a window of cw x ch the frame at line y of VRAM goes (platform.c):
  * the wide buffers are shown at their own shape, all others at 4:3. */
 void psx_fit(int cw, int ch, int y, int *vx, int *vy, int *vw, int *vh);
 int render_is_hardware(void);
+void render_list(int on); /* around the drawing of a list of primitives */
 void render_fill(int x, int y, int w, int h, uint16_t color);
 void render_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
 void render_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
@@ -162,6 +188,7 @@ void soft_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int 
 void render_convert(const uint16_t *vram, uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);
 
 int d3d_init(int scale);
+void d3d_list(int on); /* the game thread draws a list of primitives */
 void d3d_fill(int x, int y, int w, int h, uint16_t color);
 void d3d_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
 void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
@@ -185,6 +212,9 @@ void psx_audio_start(void);
 
 /* ---- pad.c --------------------------------------------------------------- */
 void psx_pad_key(int vk, int down);
+void psx_pad_mouse(int button, int down); /* VK_LBUTTON and so on */
+void psx_pad_wheel(int notches);
+const char *psx_ini_path(void); /* blasto.ini */
 void psx_pad_release(void);
 
 /* ---- libapi.c (events) ----------------------------------------------------- */

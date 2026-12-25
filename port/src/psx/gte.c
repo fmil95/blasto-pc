@@ -7,6 +7,7 @@
  * coprocessor interface: the gte_* macros of inline_c.h call these
  * functions directly.
  */
+#include <intrin.h>
 #include <math.h>
 #include <string.h>
 
@@ -38,9 +39,21 @@ typedef struct
     int16_t zsf3, zsf4;
     uint32_t flag;
     PsxExact exact[3]; /* SXY0..2 before rounding (exact.c) */
+    int scale;         /* psx_exact_scale */
+    int tr_rest[3];    /* what the translation lost to rounding, in 4096ths (psx_exact_ldtr) */
 } Gte;
 
 static Gte g;
+
+/* where things were halfway from the last step (tween.c) */
+static struct
+{
+    int on;             /* there is one: `still` is this step's view to that one's */
+    double still[3][4];
+    int times;          /* psx_tween_depth */
+    int loaded;         /* the matrix changed since `was` was looked for */
+    const double *was;  /* 3x4, model to that view as of the last step; NULL for what holds still */
+} middle;
 
 /* ---- saturation ------------------------------------------------------------ */
 
@@ -58,7 +71,25 @@ static int64_t mac_check(int n, int64_t v)
     return (v << 20) >> 20;
 }
 
-static int32_t lim_ir(int n, int64_t v, int lm)
+static __forceinline int32_t lim_ir(int n, int64_t v, int lm)
+{
+    int32_t lo = lm ? 0 : -0x8000;
+
+    if (v < lo)
+    {
+        g.flag |= 1u << (25 - n);
+        return lo;
+    }
+    if (v > 0x7FFF)
+    {
+        g.flag |= 1u << (25 - n);
+        return 0x7FFF;
+    }
+    return (int32_t)v;
+}
+
+/* the same for what is 32 bits already */
+static __forceinline int32_t lim_ir32(int n, int32_t v, int lm)
 {
     int32_t lo = lm ? 0 : -0x8000;
 
@@ -90,7 +121,7 @@ static uint8_t lim_color(int n, int32_t v)
     return (uint8_t)v;
 }
 
-static uint16_t lim_sz(int64_t v)
+static __forceinline uint16_t lim_sz(int64_t v)
 {
     if (v < 0)
     {
@@ -105,7 +136,22 @@ static uint16_t lim_sz(int64_t v)
     return (uint16_t)v;
 }
 
-static int32_t lim_sxy(int n, int64_t v)
+static __forceinline uint16_t lim_sz32(int32_t v)
+{
+    if (v < 0)
+    {
+        g.flag |= 1u << 18;
+        return 0;
+    }
+    if (v > 0xFFFF)
+    {
+        g.flag |= 1u << 18;
+        return 0xFFFF;
+    }
+    return (uint16_t)v;
+}
+
+static __forceinline int32_t lim_sxy(int n, int32_t v)
 {
     if (v < -0x400)
     {
@@ -135,7 +181,7 @@ static int32_t lim_ir0(int64_t v)
     return (int32_t)v;
 }
 
-static void mac0_check(int64_t v)
+static __forceinline void mac0_check(int64_t v)
 {
     if (v > 0x7FFFFFFFLL)
     {
@@ -164,7 +210,8 @@ static void init_unr(void)
 
 static uint32_t divide(uint32_t h, uint32_t sz)
 {
-    uint32_t z, n, d, u;
+    uint32_t n, d, u;
+    unsigned long top;
     uint64_t r;
 
     if (h >= sz * 2)
@@ -172,13 +219,9 @@ static uint32_t divide(uint32_t h, uint32_t sz)
         g.flag |= 1u << 17;
         return 0x1FFFF;
     }
-    z = 0;
-    while (z < 16 && !(sz & (0x8000 >> z)))
-    {
-        z++;
-    }
-    n = h << z;
-    d = sz << z;
+    _BitScanReverse(&top, sz); /* not 0: h is less than twice it */
+    n = h << (15 - top);
+    d = sz << (15 - top);
     u = unr_table[(d - 0x7FC0) >> 7] + 0x101;
     d = (0x2000080 - d * u) >> 8;
     d = (0x0000080 + d * u) >> 8;
@@ -201,7 +244,7 @@ static void push_sz(uint16_t z)
     g.sz[3] = z;
 }
 
-static void push_sxy(int32_t x, int32_t y)
+static __forceinline void push_sxy(int32_t x, int32_t y)
 {
     g.sxy[0][0] = g.sxy[1][0];
     g.sxy[0][1] = g.sxy[1][1];
@@ -224,46 +267,189 @@ static void push_color(void)
     g.rgb[2][3] = g.rgbc[3];
 }
 
+/* to the whole number next to v that is further from 0 */
+static __forceinline int32_t away(double v)
+{
+    int32_t n = (int32_t)v;
+
+    return n + (n < v && v > 0) - (n > v && v < 0);
+}
+
+void psx_gte_middle(const double to_middle[3][3])
+{
+    middle.on = to_middle != NULL;
+    middle.loaded = 1;
+    if (to_middle != NULL)
+    {
+        const double *t = &to_middle[3][0];
+        int i;
+
+        for (i = 0; i < 3; i++)
+        {
+            memcpy(middle.still[i], to_middle[i], sizeof(double) * 3);
+            middle.still[i][3] = t[i];
+        }
+    }
+}
+
+int psx_gte_seen(float z)
+{
+    return z * 2 > g.h;
+}
+
+void psx_tween_depth(int times)
+{
+    middle.times = times;
+}
+
+void psx_gte_middle_changed(void)
+{
+    middle.loaded = 1;
+}
+
+/* The packed word for a place in the halfway picture, as the GTE would give it. */
+uint32_t psx_gte_middle_word(float x, float y, float z)
+{
+    double ox = g.ofx / 65536.0, oy = g.ofy / 65536.0, k = 1;
+    int32_t ix, iy;
+
+    if (z * 2 <= g.h)
+    {
+        k = z * 2 / g.h; /* the division's limit, for what is this near or behind */
+    }
+    x = (float)(ox + (x - ox) * k);
+    y = (float)(oy + (y - oy) * k);
+    ix = x < -1024 ? -1024 : x > 1023 ? 1023 : (int32_t)floor(x);
+    iy = y < -1024 ? -1024 : y > 1023 ? 1023 : (int32_t)floor(y);
+    return (uint32_t)(uint16_t)iy << 16 | (uint16_t)ix;
+}
+
 /* ---- operations ----------------------------------------------------------------- */
 
-static void set_mac_ir(int64_t m1, int64_t m2, int64_t m3, int sh, int lm)
+/* two 16-bit values: their product fits in 32 bits, which is much faster in a 32-bit program */
+#define MUL(a, b) (int64_t)((int32_t)(a) * (int32_t)(b))
+
+static __forceinline void set_mac_ir(int64_t m1, int64_t m2, int64_t m3, int sh, int lm)
 {
     g.mac[1] = (int32_t)(mac_check(1, m1) >> sh);
     g.mac[2] = (int32_t)(mac_check(2, m2) >> sh);
     g.mac[3] = (int32_t)(mac_check(3, m3) >> sh);
-    g.ir[1] = lim_ir(1, g.mac[1], lm);
-    g.ir[2] = lim_ir(2, g.mac[2], lm);
-    g.ir[3] = lim_ir(3, g.mac[3], lm);
+    g.ir[1] = lim_ir32(1, g.mac[1], lm);
+    g.ir[2] = lim_ir32(2, g.mac[2], lm);
+    g.ir[3] = lim_ir32(3, g.mac[3], lm);
 }
 
-static void rtp(int i, int sf, int last)
+/* MAC1..3 after a shift by 12: tr + (a + b + c) / 4096, of three products. In 32 bits,
+ * as sums in 64 take several times as long in a 32-bit program; the sum leaves the
+ * accumulator's 44 bits exactly when this one leaves its 32. */
+static __forceinline int32_t mac_shifted(int n, int32_t tr, int32_t a, int32_t b, int32_t c)
 {
-    int sh = sf ? 12 : 0;
-    int64_t x = g.v[i][0], y = g.v[i][1], z = g.v[i][2];
-    int64_t m1 = ((int64_t)g.tr[0] << 12) + g.rt[0][0] * x + g.rt[0][1] * y + g.rt[0][2] * z;
-    int64_t m2 = ((int64_t)g.tr[1] << 12) + g.rt[1][0] * x + g.rt[1][1] * y + g.rt[1][2] * z;
-    int64_t m3 = ((int64_t)g.tr[2] << 12) + g.rt[2][0] * x + g.rt[2][1] * y + g.rt[2][2] * z;
+    int32_t part = (a >> 12) + (b >> 12) + (c >> 12) + (((a & 4095) + (b & 4095) + (c & 4095)) >> 12);
+    int32_t v = (int32_t)((uint32_t)tr + (uint32_t)part);
+
+    if (((tr ^ v) & (part ^ v)) < 0)
+    {
+        g.flag |= 1u << ((tr >= 0 ? 31 : 28) - n);
+    }
+    return v;
+}
+
+static __forceinline void rtp(int i, int sf, int last)
+{
+    int32_t x = g.v[i][0], y = g.v[i][1], z = g.v[i][2];
+    int32_t p[3][3];
     uint32_t div;
     int64_t sxv, syv;
+    int r;
 
-    set_mac_ir(m1, m2, m3, sh, 0);
-    push_sz(lim_sz(mac_check(3, m3) >> 12));
+    for (r = 0; r < 3; r++)
+    {
+        p[r][0] = g.rt[r][0] * x;
+        p[r][1] = g.rt[r][1] * y;
+        p[r][2] = g.rt[r][2] * z;
+    }
+    if (sf)
+    {
+        g.mac[1] = mac_shifted(1, g.tr[0], p[0][0], p[0][1], p[0][2]);
+        g.mac[2] = mac_shifted(2, g.tr[1], p[1][0], p[1][1], p[1][2]);
+        g.mac[3] = mac_shifted(3, g.tr[2], p[2][0], p[2][1], p[2][2]);
+        g.ir[1] = lim_ir32(1, g.mac[1], 0);
+        g.ir[2] = lim_ir32(2, g.mac[2], 0);
+        g.ir[3] = lim_ir32(3, g.mac[3], 0);
+        push_sz(lim_sz32(g.mac[3]));
+    }
+    else
+    {
+        int64_t m3 = ((int64_t)g.tr[2] << 12) + p[2][0] + p[2][1] + p[2][2];
+
+        set_mac_ir(((int64_t)g.tr[0] << 12) + p[0][0] + p[0][1] + p[0][2],
+                   ((int64_t)g.tr[1] << 12) + p[1][0] + p[1][1] + p[1][2], m3, 0, 0);
+        push_sz(lim_sz(mac_check(3, m3) >> 12));
+    }
     div = divide(g.h, g.sz[3]);
-    sxv = (int64_t)g.ofx + g.ir[1] * (int64_t)div;
-    syv = (int64_t)g.ofy + g.ir[2] * (int64_t)div;
+    sxv = (int64_t)g.ofx + g.ir[1] * (int64_t)(int32_t)div;
+    syv = (int64_t)g.ofy + g.ir[2] * (int64_t)(int32_t)div;
     mac0_check(sxv);
     mac0_check(syv);
-    push_sxy(lim_sxy(1, sxv >> 16), lim_sxy(2, syv >> 16));
-    if (psx_exact_on && m3 >= 4096)
+    push_sxy(lim_sxy(1, (int32_t)(sxv >> 16)), lim_sxy(2, (int32_t)(syv >> 16)));
+    if (psx_exact_on)
     {
-        /* the same projection without rounding, or the limits on its parts */
+        /* the same projection without rounding, or the limits on its parts.
+         * Behind the camera too: with its depth the renderer cuts a polygon
+         * where it should, and not at coordinates the GTE limited. All these
+         * sums are whole numbers that a double holds. */
         PsxExact *e = &g.exact[2];
-        double k = (double)g.h / (double)m3;
+        double m[3], k;
 
-        e->x = (float)(g.ofx / 65536.0 + (double)m1 * k);
-        e->y = (float)(g.ofy / 65536.0 + (double)m2 * k);
-        e->z = (float)((double)m3 / 4096.0);
+        for (r = 0; r < 3; r++)
+        {
+            m[r] = g.tr[r] * 4096.0 + p[r][0] + p[r][1] + p[r][2] + g.tr_rest[r];
+        }
+        if (m[2] > -64 && m[2] < 64)
+        {
+            m[2] = m[2] < 0 ? -64 : 64;
+        }
+        k = (double)g.h / m[2];
+        e->x = (float)(g.ofx / 65536.0 + m[0] * k);
+        e->y = (float)(g.ofy / 65536.0 + m[1] * k);
+        e->z = (float)(m[2] / 4096.0);
+        if (!middle.on)
+        {
+            e->mx = e->x;
+            e->my = e->y;
+            e->mz = e->z;
+        }
+        else
+        {
+            const double (*s)[4] = middle.still;
+            const double *w;
+            double v[3];
+
+            if (middle.loaded)
+            {
+                middle.loaded = 0;
+                middle.was = psx_tween_find(g.rt, g.tr);
+            }
+            w = middle.was;
+            for (r = 0; r < 3; r++)
+            {
+                v[r] = (s[r][0] * m[0] + s[r][1] * m[1] + s[r][2] * m[2]) / 4096.0 + s[r][3] * middle.times;
+                if (w != NULL)
+                {
+                    v[r] = (v[r] + w[r * 4] * x + w[r * 4 + 1] * y + w[r * 4 + 2] * z + w[r * 4 + 3]) / 2;
+                }
+            }
+            if (v[2] > -1.0 / 64 && v[2] < 1.0 / 64)
+            {
+                v[2] = v[2] < 0 ? -1.0 / 64 : 1.0 / 64;
+            }
+            k = (double)g.h / v[2];
+            e->mx = (float)(g.ofx / 65536.0 + v[0] * k);
+            e->my = (float)(g.ofy / 65536.0 + v[1] * k);
+            e->mz = (float)v[2];
+        }
         e->word = sxy_word(2);
+        e->scale = g.scale;
         e->ok = 1;
     }
     if (last)
@@ -280,7 +466,8 @@ static void mvmva(int sf, int mx, int vi, int cv, int lm)
     int sh = sf ? 12 : 0;
     int16_t (*m)[3];
     int16_t garbage[3][3];
-    int64_t vx, vy, vz, t[3] = {0, 0, 0};
+    int32_t vx, vy, vz;
+    int64_t t[3] = {0, 0, 0};
 
     switch (mx)
     {
@@ -316,14 +503,15 @@ static void mvmva(int sf, int mx, int vi, int cv, int lm)
             /* the far-colour vector is broken in hardware: only the last
              * column takes part */
             t[0] = (int64_t)g.fc[0] << 12; t[1] = (int64_t)g.fc[1] << 12; t[2] = (int64_t)g.fc[2] << 12;
-            set_mac_ir(m[0][1] * vy + m[0][2] * vz, m[1][1] * vy + m[1][2] * vz, m[2][1] * vy + m[2][2] * vz,
+            set_mac_ir(MUL(m[0][1], vy) + MUL(m[0][2], vz), MUL(m[1][1], vy) + MUL(m[1][2], vz), MUL(m[2][1], vy) + MUL(m[2][2], vz),
                        sh, lm);
             return;
         default:
             break;
     }
-    set_mac_ir(t[0] + m[0][0] * vx + m[0][1] * vy + m[0][2] * vz, t[1] + m[1][0] * vx + m[1][1] * vy + m[1][2] * vz,
-               t[2] + m[2][0] * vx + m[2][1] * vy + m[2][2] * vz, sh, lm);
+    set_mac_ir(t[0] + MUL(m[0][0], vx) + MUL(m[0][1], vy) + MUL(m[0][2], vz),
+               t[1] + MUL(m[1][0], vx) + MUL(m[1][1], vy) + MUL(m[1][2], vz),
+               t[2] + MUL(m[2][0], vx) + MUL(m[2][1], vy) + MUL(m[2][2], vz), sh, lm);
 }
 
 /* Light the normal V[vi] into IR1..3 (local light, then light colour). */
@@ -391,13 +579,17 @@ void psx_gte_op(unsigned long cmd)
                          (int64_t)g.sxy[1][0] * g.sxy[0][1] - (int64_t)g.sxy[2][0] * g.sxy[1][1];
             mac0_check(m0);
             g.mac[0] = (int32_t)m0;
-            if (g.exact[0].ok && g.exact[1].ok && g.exact[2].ok)
+            if (psx_exact_draw && g.exact[0].ok && g.exact[1].ok && g.exact[2].ok)
             {
                 /* which way it faces, from where it really is */
                 const PsxExact *a = &g.exact[0], *b = &g.exact[1], *c = &g.exact[2];
                 double area = ((double)b->x - a->x) * ((double)c->y - a->y) - ((double)b->y - a->y) * ((double)c->x - a->x);
 
-                g.mac[0] = area > 2e9 ? 2000000000 : area < -2e9 ? -2000000000 : area > 0 ? (int32_t)ceil(area) : (int32_t)floor(area);
+                if ((a->z < 0) ^ (b->z < 0) ^ (c->z < 0))
+                {
+                    area = -area; /* a corner behind the camera is mirrored */
+                }
+                g.mac[0] = area > 2e9 ? 2000000000 : area < -2e9 ? -2000000000 : away(area);
             }
             break;
         }
@@ -627,6 +819,7 @@ void psx_gte_ldsz4(long a, long b, long c, long d)
 /* Outer product operands: IR1..3 and the diagonal of the rotation matrix. */
 void psx_gte_ldopv1(const void *v)
 {
+    middle.loaded = 1;
     const int32_t *l = (const int32_t *)v;
     g.rt[0][0] = (int16_t)l[0];
     g.rt[1][1] = (int16_t)l[1];
@@ -643,6 +836,8 @@ void psx_gte_ldopv2(const void *v)
 
 void psx_gte_ldtr(long x, long y, long z)
 {
+    g.tr_rest[0] = g.tr_rest[1] = g.tr_rest[2] = 0;
+    middle.loaded = 1;
     g.tr[0] = x;
     g.tr[1] = y;
     g.tr[2] = z;
@@ -653,13 +848,15 @@ static void load_matrix(int16_t m[3][3], const void *src)
     memcpy(m, ((const MATRIX *)src)->m, sizeof(int16_t) * 9);
 }
 
-void psx_gte_SetRotMatrix(const void *m) { load_matrix(g.rt, m); }
+void psx_gte_SetRotMatrix(const void *m) { load_matrix(g.rt, m); middle.loaded = 1; }
 void psx_gte_SetLightMatrix(const void *m) { load_matrix(g.llm, m); }
 void psx_gte_SetColorMatrix(const void *m) { load_matrix(g.lcm, m); }
 
 void psx_gte_SetTransMatrix(const void *m)
 {
     const MATRIX *x = (const MATRIX *)m;
+    g.tr_rest[0] = g.tr_rest[1] = g.tr_rest[2] = 0;
+    middle.loaded = 1;
     g.tr[0] = x->t[0];
     g.tr[1] = x->t[1];
     g.tr[2] = x->t[2];
@@ -668,6 +865,8 @@ void psx_gte_SetTransMatrix(const void *m)
 void psx_gte_SetTransVector(const void *v)
 {
     const int32_t *l = (const int32_t *)v;
+    g.tr_rest[0] = g.tr_rest[1] = g.tr_rest[2] = 0;
+    middle.loaded = 1;
     g.tr[0] = l[0];
     g.tr[1] = l[1];
     g.tr[2] = l[2];
@@ -721,6 +920,12 @@ void psx_gte_stsxy(void *p) { put_sxy(p, 2); }
 void psx_gte_stsxy0(void *p) { put_sxy(p, 0); }
 void psx_gte_stsxy1(void *p) { put_sxy(p, 1); }
 void psx_gte_stsxy2(void *p) { put_sxy(p, 2); }
+
+void psx_gte_stsxy01(void *a, void *b)
+{
+    put_sxy(a, 0);
+    put_sxy(b, 1);
+}
 
 void psx_gte_stsxy3(void *a, void *b, void *c)
 {
@@ -846,6 +1051,96 @@ void psx_exact_mtc2(int r, const PsxExact *e)
     }
 }
 
+void psx_exact_ldtr(const void *m, const void *v)
+{
+    const MATRIX *x = (const MATRIX *)m;
+    const int32_t *l = (const int32_t *)v;
+    int64_t rest[3];
+    int i;
+
+    for (i = 0; i < 3; i++)
+    {
+        rest[i] = (int64_t)x->m[i][0] * l[0] + (int64_t)x->m[i][1] * l[1] + (int64_t)x->m[i][2] * l[2] -
+                  (int64_t)g.tr[i] * 4096;
+        if (rest[i] < -3 * 4096 || rest[i] > 3 * 4096)
+        {
+            return; /* it was something else */
+        }
+    }
+    for (i = 0; i < 3; i++)
+    {
+        g.tr_rest[i] = (int)rest[i];
+    }
+}
+
+/* the projection of what is PSX_EXACT_FIXED */
+static double fixed_h, fixed_x, fixed_y;
+
+void psx_exact_scale(int scale)
+{
+    g.scale = scale;
+    if (scale & PSX_EXACT_FIXED)
+    {
+        fixed_h = g.h;
+        fixed_x = g.ofx / 65536.0;
+        fixed_y = g.ofy / 65536.0;
+    }
+}
+
+/* How far the camera is from the plane that three corners lie in, in units of their depth; 0 if they are in a line. */
+double psx_exact_plane(const PsxExact *a, const PsxExact *b, const PsxExact *c)
+{
+    const PsxExact *e[3];
+    double p[3][3], u[3], v[3], n[3], len;
+    int i;
+
+    e[0] = a;
+    e[1] = b;
+    e[2] = c;
+    if (fixed_h == 0)
+    {
+        return 0;
+    }
+    for (i = 0; i < 3; i++)
+    {
+        p[i][0] = (e[i]->x - fixed_x) * e[i]->z / fixed_h;
+        p[i][1] = (e[i]->y - fixed_y) * e[i]->z / fixed_h;
+        p[i][2] = e[i]->z;
+    }
+    for (i = 0; i < 3; i++)
+    {
+        u[i] = p[1][i] - p[0][i];
+        v[i] = p[2][i] - p[0][i];
+    }
+    n[0] = u[1] * v[2] - u[2] * v[1];
+    n[1] = u[2] * v[0] - u[0] * v[2];
+    n[2] = u[0] * v[1] - u[1] * v[0];
+    len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    return len < 1 ? 0 : fabs(n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2]) / len;
+}
+
+void psx_exact_addtr(float x, float y, float z)
+{
+    g.tr_rest[0] += (int)x;
+    g.tr_rest[1] += (int)y;
+    g.tr_rest[2] += (int)z;
+}
+
+void psx_exact_ldsxy3(const void *a, const void *b, const void *c)
+{
+    const uint32_t *w[3];
+    int i;
+
+    w[0] = a;
+    w[1] = b;
+    w[2] = c;
+    psx_gte_ldsxy3(*w[0], *w[1], *w[2]);
+    for (i = 0; i < 3; i++)
+    {
+        psx_exact_load(w[i], *w[i], &g.exact[i]);
+    }
+}
+
 /* gtedraw.s splits a near polygon at an edge's middle, rounded to whole units:
  * off the edge its unsplit neighbour draws, leaving pinholes between them. */
 void psx_exact_middle(const void *a, const void *b)
@@ -859,6 +1154,13 @@ void psx_exact_middle(const void *a, const void *b)
         e->x = (float)(((double)p.x * p.z + (double)q.x * q.z) / z);
         e->y = (float)(((double)p.y * p.z + (double)q.y * q.z) / z);
         e->z = (float)(z / 2);
+        z = (double)p.mz + q.mz;
+        if (z < -0.01 || z > 0.01)
+        {
+            e->mx = (float)(((double)p.mx * p.mz + (double)q.mx * q.mz) / z);
+            e->my = (float)(((double)p.my * p.mz + (double)q.my * q.mz) / z);
+            e->mz = (float)(z / 2);
+        }
     }
 }
 
@@ -867,6 +1169,8 @@ void psx_exact_middle(const void *a, const void *b)
 void psx_gte_init(void)
 {
     memset(&g, 0, sizeof(g));
+    g.scale = PSX_EXACT_WORLD;
+    middle.times = 1;
     init_unr();
     g.zsf3 = 0x155;
     g.zsf4 = 0x100;
@@ -886,6 +1190,8 @@ void psx_gte_get_rot(MATRIX *m)
 void psx_gte_set_rot_trans(const MATRIX *m)
 {
     memcpy(g.rt, m->m, sizeof(g.rt));
+    g.tr_rest[0] = g.tr_rest[1] = g.tr_rest[2] = 0;
+    middle.loaded = 1;
     g.tr[0] = m->t[0];
     g.tr[1] = m->t[1];
     g.tr[2] = m->t[2];
@@ -1072,9 +1378,11 @@ void psx_gte_ctc2(int r, unsigned long v)
     {
         case 0: case 1: case 2: case 3: case 4:
             set_matrix_word(g.rt, r, v);
+            middle.loaded = 1;
             break;
         case 5: case 6: case 7:
             g.tr[r - 5] = (int32_t)v;
+            middle.loaded = 1;
             break;
         case 8: case 9: case 10: case 11: case 12:
             set_matrix_word(g.llm, r - 8, v);

@@ -54,20 +54,60 @@ PSXAPI void psx_wide_buffer(int i, int *x, int *y);
  * vertex, kept beside its packed 16-bit x, y (`word`). */
 typedef struct PsxExact
 {
-    float x, y, z; /* screen position as the GTE has it, and depth */
+    float x, y, z; /* screen position as the GTE has it, and depth: negative behind the camera, never 0 */
+    float mx, my, mz; /* the same, halfway from the last step (tween.c) */
     unsigned int word;
+    int scale; /* of the depth: 1 + the shift that makes it the level's, or 0 for what has a place of its own */
     int ok;
 } PsxExact;
+/* The scale (PsxExact) of what is projected from now on. */
+PSXAPI void psx_exact_scale(int scale);
+#define PSX_EXACT_BEHIND 32 /* added for what whatever is nearer hides, even if only by a little */
+#define PSX_EXACT_FIXED 64 /* added for what holds still, where only what lies in the plane of something nearer may be over it */
+#define PSX_EXACT_WORLD 4 /* of what is no model: the level's own units, 8 for one of depth */
 /* A projected word was stored at p, or read from it. */
 PSXAPI void psx_exact_store(const void *p, unsigned int word, const PsxExact *e);
 PSXAPI int psx_exact_load(const void *p, unsigned int word, PsxExact *e);
 /* *dst was copied from *src. */
 PSXAPI void psx_exact_copy(const void *dst, const void *src);
+/* *dst is *src moved by whole pixels. */
+PSXAPI void psx_exact_moved(const void *dst, const void *src);
+/* The same, and what was meant is dx, dy. */
+PSXAPI void psx_exact_moved_by(const void *dst, const void *src, float dx, float dy);
+/* gte_ldsxy3 of the words at a, b and c. */
+PSXAPI void psx_exact_ldsxy3(const void *a, const void *b, const void *c);
+/* The translation just loaded is matrix m * vector v / 4096: keeps what the
+ * division dropped, up to a unit, which would open cracks between models. */
+PSXAPI void psx_exact_ldtr(const void *m, const void *v);
+/* The depth of the one at p; 0 without one. */
+PSXAPI float psx_exact_depth(const void *p);
+/* Whether the word at p has an exact position. */
+PSXAPI int psx_exact_has(const void *p);
+/* To the translation loaded: a fraction of a unit, in 4096ths. */
+PSXAPI void psx_exact_addtr(float x, float y, float z);
+PSXAPI int psx_exact_enabled(void); /* is stable geometry on? */
 PSXAPI void psx_exact_move(PsxExact *e, unsigned int was, unsigned int now);
 /* The GTE's SXY register r (12 to 14) was read, or written. */
 PSXAPI void psx_exact_mfc2(int r, PsxExact *e);
 PSXAPI void psx_exact_mtc2(int r, const PsxExact *e);
 /* SXY2 is the middle of the edge between the vertices stored at a and b. */
 PSXAPI void psx_exact_middle(const void *a, const void *b);
+
+
+/* 60 FPS (tween.c). Once a step, when the camera is known: its matrix (level to
+ * view) and place. */
+PSXAPI void psx_tween_camera(const void *matrix, int x, int y, int z);
+/* `matrix`, about to be loaded into the GTE or just loaded, places what a and b
+ * name: the same names in the step before say where it was. */
+PSXAPI void psx_tween_matrix(const void *matrix, const void *a, int b);
+/* The game projects sprites from `times` as far as they are, in the same direction: until it says 1 again. */
+PSXAPI void psx_tween_depth(int times);
+/* The words at p, `n` of them every `stride` bytes, were put around the point at
+ * `src` (where a projected word was stored), or around the last one projected
+ * if src is NULL: they move with it. */
+PSXAPI void psx_tween_anchor(const void *p, int n, int stride, const void *src);
+/* The same words are on the screen, and moved dx, dy pixels in this step. */
+PSXAPI void psx_tween_moved(const void *p, int n, int stride, int dx, int dy);
+PSXAPI int psx_tween_enabled(void); /* is there a picture between each two of the game's? */
 
 #endif /* PSXPC_H */

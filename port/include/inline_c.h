@@ -56,6 +56,7 @@ PSXAPI void psx_gte_stsxy2(void *p);
 PSXAPI void psx_gte_stsxy3(void *p0, void *p1, void *p2);
 PSXAPI void psx_gte_stsxy3c(void *p);
 PSXAPI void psx_gte_stsxy3_stride(void *prim, int first, int stride);
+PSXAPI void psx_gte_stsxy01(void *a, void *b);
 PSXAPI void psx_gte_stsz(void *p);
 PSXAPI void psx_gte_stsz3(void *p0, void *p1, void *p2);
 PSXAPI void psx_gte_stsz4(void *p0, void *p1, void *p2, void *p3);

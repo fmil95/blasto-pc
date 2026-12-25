@@ -28,7 +28,7 @@ the CPU does:
   along where the vertex is loaded, stored, moved to or from the GTE, or
   shifted;
 - the screen's left and right edges, where polygons being split are left
-  out, move by pc_side (blasto.h) with Hor+;
+  out, move by pc_cull (blasto_pc.c) with Hor+ and 60 FPS;
 - ordering-table links made from a primitive's address (`and rd, prim,
   0xFFFFFF` stored into an OT entry) use psx_link, as libgpu does.
 
@@ -285,10 +285,14 @@ def emit_insn(ins, fname, nxt):
         return f"*({STORES[op]} *){mem(a[1])} = ({STORES[op]}){reg(a[0])};"
     if op == "lui" and a == ["$v1", "(0x2000000 >> 16)"]:
         # the right edge of the screen, for polygons all past it
-        return "v1 = (u32)(0x200 + pc_side) << 16;"
+        return "v1 = (u32)(0x200 + pc_cull) << 16;"
+    if op == "lui" and a == ["$v1", "(0xF00000 >> 16)"]:
+        return "v1 = (u32)(0xF0 + pc_cull_y) << 16;"
+    if op == "and" and getattr(ins, "all_above", False):
+        return "v0 = (s32)s0 >> 16 < -pc_cull_y && (s32)s1 >> 16 < -pc_cull_y && (s32)s2 >> 16 < -pc_cull_y ? 0x80000000u : 0;"
     if op == "and" and getattr(ins, "all_left", False):
         # v1 is the sign of x: the polygon is all past the left edge
-        return "v0 = (s16)s0 < -pc_side && (s16)s1 < -pc_side && (s16)s2 < -pc_side;"
+        return "v0 = (s16)s0 < -pc_cull && (s16)s1 < -pc_cull && (s16)s2 < -pc_cull;"
     d = a[0].lstrip("$") if a else None
     if d == "zero":
         return ""  # writes to $zero are dropped
@@ -411,6 +415,11 @@ def translate(fname, body, out):
             want = [["$v0", "$s0", "$s1"], ["$v0", "$v0", "$s2"], ["$v0", "$v0", "$v1"]]
             assert [(i.op, i.args) for i in body[k + 1:k + 4]] == [("and", w) for w in want], ins.line
             body[k + 3].all_left = True
+    # the same two `and` and a bltz: y is negative in all three, the top
+    for k, ins in enumerate(body[:-1]):
+        if ins.op == "and" and ins.args == ["$v0", "$v0", "$s2"] and body[k + 1].op == "bltz":
+            assert body[k + 1].args[0] == "$v0" and body[k - 1].args == ["$v0", "$s0", "$s1"], ins.line
+            ins.all_above = True
     returns = []  # where hand-set return addresses point
     for ins in body:
         if ins.op == "ori" and ins.args[0] == "$ra":
@@ -551,7 +560,7 @@ def main():
         "",
         "extern u8 D_80010000[];",
         "extern u8 pc_null_page[0x1000];",
-        "extern s32 pc_side;",
+        "extern s32 pc_cull, pc_cull_y;",
     ]
     for s in sorted(symbols - set(data)):
         out.append(f"extern u8 {s}[];")
