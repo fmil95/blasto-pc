@@ -24,8 +24,6 @@
 
 /* Vertical blanks delivered since start. */
 extern volatile uint32_t psx_vblank_count;
-/* Seconds since start (high-resolution clock). */
-double psx_time(void);
 void psx_gpu_frame_drawn(void); /* libgpu.c: drawing after a switch is done */
 int psx_gpu_switch_drawing(void); /* libgpu.c: the game is drawing the frame it switched to */
 void psx_display_switched(void);
@@ -120,6 +118,8 @@ typedef struct
     int abr;       /* blending mode 0..3 */
     int tpage_x, tpage_y, tex_mode; /* tex_mode: 0 4-bit, 1 8-bit, 2 15-bit */
     int clut_x, clut_y;
+    int fades; /* polygons: PSX_EXACT_FADES */
+    int bank; /* polygons: where both are (psx_bank_load), 0 for VRAM */
     int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y; /* texture window, in pixels */
     int dither;
     int set_mask, check_mask;
@@ -149,6 +149,7 @@ extern int psx_opt_filter;    /* filter=: 1 (bilinear) smooths textures (hardwar
 double psx_exact_plane(const PsxExact *a, const PsxExact *b, const PsxExact *c); /* gte.c */
 extern int psx_exact_on;      /* the exact positions of vertices are kept, with their depth (exact.c) */
 extern int psx_fps60;         /* fps_limit=60: pictures between the game's steps (tween.c) */
+extern float psx_fade_from, psx_fade_to; /* psx_exact_fade */
 extern int psx_exact_draw;    /* stable_geometry=: 1 draws polygons from them */
 void psx_exact_init(const void *base, uint32_t size);
 void psx_exact_frame(void);
@@ -193,6 +194,7 @@ void d3d_triangle(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1, 
 void d3d_rect(const GpuState *st, int x, int y, int w, int h, const GpuVertex *c);
 void d3d_line(const GpuState *st, const GpuVertex *v0, const GpuVertex *v1);
 void d3d_load(int x, int y, int w, int h, const uint16_t *src);
+void d3d_bank_load(int bank, int x, int y, int w, int h, const void *src);
 void d3d_store(int x, int y, int w, int h, uint16_t *dst);
 void d3d_move(int sx, int sy, int dx, int dy, int w, int h);
 void d3d_scanout(uint32_t *dst, int dst_pitch, int x, int y, int w, int h, int rgb24);

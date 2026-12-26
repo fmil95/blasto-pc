@@ -17,6 +17,17 @@ PSXAPI void psx_log(const char *fmt, ...);
 /* Copies `size` bytes at `offset` of the disc file `name` (e.g.
  * "BLASTO.EXE;1") into `dst`. Returns 0 if it cannot. */
 PSXAPI int psx_read_disc_file(const char *name, unsigned int offset, void *dst, unsigned int size);
+PSXAPI double psx_time(void); /* seconds since start (high-resolution clock) */
+
+/* The same, from sector `lba` on. */
+PSXAPI int psx_read_disc_at(int lba, unsigned int offset, void *dst, unsigned int size);
+/* Texture memory of the PC's own (hardware renderer): banks 1 to PSX_BANKS, each as large as
+ * the PS1's VRAM. A polygon uses bank n for its texture and CLUT with n << PSX_BANK_SHIFT in
+ * its tpage and PSX_BANK_CLUT in its CLUT, bits the PS1 has no use for. */
+#define PSX_BANKS 15
+#define PSX_BANK_SHIFT 12
+#define PSX_BANK_CLUT 0x8000
+PSXAPI void psx_bank_load(int bank, int x, int y, int w, int h, const void *data);
 
 /* An overlay that keeps its own copy of the boot parameter block (because
  * its data points into it) names it here; it is copied back to
@@ -64,7 +75,11 @@ typedef struct PsxExact
 PSXAPI void psx_exact_scale(int scale);
 #define PSX_EXACT_BEHIND 32 /* added for what whatever is nearer hides, even if only by a little */
 #define PSX_EXACT_FIXED 64 /* added for what holds still, where only what lies in the plane of something nearer may be over it */
+#define PSX_EXACT_FADES 16 /* added for what goes over into the sky, at psx_exact_fade's distances */
 #define PSX_EXACT_WORLD 4 /* of what is no model: the level's own units, 8 for one of depth */
+/* The depths where PSX_EXACT_FADES begins and is complete: nothing is left there but what
+ * was drawn before the first of these, the sky. */
+PSXAPI void psx_exact_fade(float from, float to);
 /* A projected word was stored at p, or read from it. */
 PSXAPI void psx_exact_store(const void *p, unsigned int word, const PsxExact *e);
 PSXAPI int psx_exact_load(const void *p, unsigned int word, PsxExact *e);

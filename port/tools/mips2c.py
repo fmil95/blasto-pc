@@ -22,7 +22,8 @@ the CPU does:
 - the GTE is the port's (gte.c): mtc2/mfc2/ctc2/cfc2/lwc2/swc2 move its
   registers by number, and each command calls psx_gte_op;
 - an ordering-table slot (`andi rd, rs, 0x1FFC`) past the table's far end
-  is clamped to the far end instead of wrapping to the near end;
+  is clamped to the far end instead of wrapping to the near end, or with
+  stable 3D in a table of its own (blasto_pc.c);
 - the registers that carry projected vertices (XY_REGS) each have an
   `x_...` beside them with the vertex's exact position (exact.c), carried
   along where the vertex is loaded, stored, moved to or from the GTE, or
@@ -340,6 +341,8 @@ def emit_insn(ins, fname, nxt):
         if op == "srav":
             return f"{d} = (u32)((s32){s} >> ({t} & 31));"
         return f"{d} = {s} {'<<' if op == 'sllv' else '>>'} ({t} & 31);"
+    if op == "addiu" and a[1:] == ["$zero", "0x251C"]:
+        return f"{reg(a[0])} = pc_far_y;"
     if op in ("addiu", "addi"):
         v, sym = imm(a[2])
         return f"{d} = {s} + {sym};" if sym else f"{d} = {s} + {num(v)};"
@@ -350,8 +353,8 @@ def emit_insn(ins, fname, nxt):
             # An ordering-table slot (2048 entries): depth past the far end
             # wrapped around to the nearest slots, so distant ground drawn in
             # a cutscene landed on top of everything as thin lines. Clamped
-            # to the farthest slot on PC.
-            return f"{d} = (s32){s} >= 0x2000 ? 0x1FFCu : {s} & 0x1FFCu;"
+            # to the farthest slot on PC, or in the far table (blasto_pc.c).
+            return f"{d} = pc_ot_slot((s32){s});"
         return f"{d} = {s} {dict(andi='&', ori='|', xori='^')[op]} 0x{v & 0xFFFF:X}u;"
     if op == "slti":
         v, _ = imm(a[2])
@@ -561,6 +564,8 @@ def main():
         "extern u8 D_80010000[];",
         "extern u8 pc_null_page[0x1000];",
         "extern s32 pc_cull, pc_cull_y;",
+        "extern u32 pc_far_y;",
+        "u32 pc_ot_slot(s32 at);",
     ]
     for s in sorted(symbols - set(data)):
         out.append(f"extern u8 {s}[];")

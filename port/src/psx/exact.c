@@ -17,6 +17,7 @@
 #include "psx_internal.h"
 
 int psx_exact_on, psx_exact_draw, psx_fps60 = 1;
+float psx_fade_from, psx_fade_to = 1;
 
 typedef struct
 {
@@ -165,6 +166,12 @@ void psx_exact_moved_by(const void *dst, const void *src, float dx, float dy)
     e.my += dy;
     e.word = now;
     psx_exact_store(dst, now, &e);
+}
+
+void psx_exact_fade(float from, float to)
+{
+    psx_fade_from = from;
+    psx_fade_to = to > from ? to : from + 1;
 }
 
 int psx_exact_enabled(void)

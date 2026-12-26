@@ -45,18 +45,60 @@ extern DISPENV D_801FB4B0[2];
 s32 pc_cull, pc_cull_y;
 
 /* Where frame i's primitives are built. The wide view draws about a third
- * more of the level, which the PS1's buffers have no room for, and 60 FPS
- * what is past its edges. */
+ * more of the level, which the PS1's buffers have no room for, 60 FPS what is
+ * past its edges, and stable 3D what is further away. */
 u8 *pc_prim_buffer(s32 i)
 {
-    static u32 wide[2][0x60000 / 4];
+    static u32 wide[2][0x200000 / 4];
 
-    if (pc_side == 0 && !psx_tween_enabled())
+    if (pc_side == 0 && !psx_tween_enabled() && !psx_exact_enabled())
     {
         return (u8 *)LOWRAM(0x80010100) + pc_prim_size * i;
     }
     pc_prim_size = sizeof(wide[0]);
     return (u8 *)wide[i];
+}
+
+/* ---- Stable 3D's far level (func_8006B7A0) ---- */
+
+/* The game's ordering table ends at a depth of 16384, and at 16128 is the sky,
+ * drawn over whatever is further. What is beyond goes to a table of its own,
+ * which is drawn right after the sky. */
+#define SKY_SLOT  0x1F80 /* in bytes, 4 for each 8 of depth */
+#define FAR_SLOTS 0x2000
+extern u8 *D_800CDCC4;
+static u32 far_table[2][FAR_SLOTS];
+static u8 *far_of; /* the game's table that has the far one in it */
+static u32 *far_now;
+
+/* how far up and down from the camera a cell's polygons are drawn (gtedraw.s) */
+u32 pc_far_y = 0x251C;
+
+/* The game's table was just cleared. */
+void pc_far_begin(void)
+{
+    u32 *before = (u32 *)(D_800CDCC4 + SKY_SLOT) - 1; /* the first drawn after the sky */
+
+    if (!psx_exact_enabled())
+    {
+        return;
+    }
+    far_now = far_table[D_800CDCC4 != D_800D4178];
+    far_of = D_800CDCC4;
+    ClearOTagR((u_long *)far_now, FAR_SLOTS);
+    far_now[0] = (far_now[0] & 0xFF000000) | (*before & 0xFFFFFF);
+    *before = (*before & 0xFF000000) | OTLINK(&far_now[FAR_SLOTS - 1]);
+}
+
+/* From D_800CDCC4 to the slot for `at`, twice the depth the game sorts by. */
+u32 pc_ot_slot(s32 at)
+{
+    if (at >= SKY_SLOT && far_of == D_800CDCC4)
+    {
+        at = (at - SKY_SLOT) >> 2;
+        return (u32)&far_now[at < FAR_SLOTS ? at : FAR_SLOTS - 1] - (u32)D_800CDCC4;
+    }
+    return at >= 0x2000 ? 0x1FFC : at & 0x1FFC;
 }
 
 /* Where (0, 0) of frame i is in VRAM. */
@@ -231,5 +273,6 @@ __declspec(dllexport) void overlay_entry(void)
     pc_side = (psx_wide_width() - 0x200) / 2;
     pc_cull = pc_side + (psx_tween_enabled() ? 0x40 : 0);
     pc_cull_y = psx_tween_enabled() ? 0x20 : 0;
+    pc_far_y = psx_exact_enabled() ? 0x7000 : 0x251C;
     func_80038E14(0, NULL);
 }

@@ -65,6 +65,7 @@ static const char shader_src[] =
     "    float4 g_col; /* fill colour */\n"
     "    int4 g_dep;   /* place of the depths in VRAM, x and y; are there any? */\n"
     "    int4 g_org;   /* place of the target in VRAM, x and y */\n"
+    "    float4 g_fade; /* where it begins and is complete, as VO.depth; place of g_sky in VRAM */\n"
     "};\n"
     "Texture2D<float4> g_vram : register(t0);\n"
     "Texture2D<uint> g_upload : register(t1);\n"
@@ -73,6 +74,8 @@ static const char shader_src[] =
     "#else\n"
     "Texture2D<float> g_depth : register(t2);\n"
     "#endif\n"
+    "Texture2D<uint> g_banks : register(t3); /* psx_bank_load, one below the other */\n"
+    "Texture2D<float4> g_sky : register(t4); /* what far scenery fades into */\n"
     "\n"
     "/* A stored n/31 is off by up to 0.06 of a step after 8 bits; the average\n"
     " * blend leaves halves, which the PS1 rounds down. */\n"
@@ -94,6 +97,15 @@ static const char shader_src[] =
     "{\n"
     "    p &= int2(1023, VRAM_YMASK);\n"
     "    return enc(g_vram.Load(int3(p * g_misc.x, 0)));\n"
+    "}\n"
+    "/* Of a texture or CLUT, in VRAM or in a bank. */\n"
+    "uint load_from(uint bank, int2 p)\n"
+    "{\n"
+    "    if (bank != 0u)\n"
+    "    {\n"
+    "        return g_banks.Load(int3(p.x & 1023, (p.y & 511) + (int(bank) - 1) * 512, 0));\n"
+    "    }\n"
+    "    return load16(p);\n"
     "}\n"
     "\n"
     "struct VI\n"
@@ -173,7 +185,7 @@ static const char shader_src[] =
     "    int row = v, column = u;\n"
     "    int2 tp = int2(i.tex & 1023u, (i.tex >> 10) & 1023u);\n"
     "    int2 cl = int2(i.clut & 1023u, (i.clut >> 10) & 1023u);\n"
-    "    uint mode = (i.tex >> 20) & 3u;\n"
+    "    uint mode = (i.tex >> 20) & 3u, bank = (i.clut >> 20) & 15u;\n"
     "    u = ((u & 255) & ~mx) | (ox & mx);\n"
     "    v = ((v & 255) & ~my) | (oy & my);\n"
     "    if ((i.tex >> 31) != 0u)\n"
@@ -190,15 +202,15 @@ static const char shader_src[] =
     "    }\n"
     "    if (mode == 0u)\n"
     "    {\n"
-    "        uint w = load16(tp + int2(u >> 2, v));\n"
-    "        return load16(cl + int2((w >> ((u & 3) * 4)) & 15u, 0));\n"
+    "        uint w = load_from(bank, tp + int2(u >> 2, v));\n"
+    "        return load_from(bank, cl + int2((w >> ((u & 3) * 4)) & 15u, 0));\n"
     "    }\n"
     "    if (mode == 1u)\n"
     "    {\n"
-    "        uint w = load16(tp + int2(u >> 1, v));\n"
-    "        return load16(cl + int2((w >> ((u & 1) * 8)) & 255u, 0));\n"
+    "        uint w = load_from(bank, tp + int2(u >> 1, v));\n"
+    "        return load_from(bank, cl + int2((w >> ((u & 1) * 8)) & 255u, 0));\n"
     "    }\n"
-    "    return load16(tp + int2(u, v));\n"
+    "    return load_from(bank, tp + int2(u, v));\n"
     "}\n"
     "float3 rgb5(uint t)\n"
     "{\n"
@@ -354,6 +366,19 @@ static const char shader_src[] =
     "        }\n"
     "        /* 2: the subtracting blend state */\n"
     "    }\n"
+    "    if ((i.clut & 0x1000000u) != 0u)\n"
+    "    {\n"
+    "        float t = saturate((i.depth - g_fade.x) / (g_fade.y - g_fade.x));\n"
+    "        if (semi)\n"
+    "        {\n"
+    "            o.c0.rgb *= 1.0 - t;\n"
+    "            o.c1.rgb = lerp(o.c1.rgb, 1.0, t);\n"
+    "        }\n"
+    "        else if (t > 0.0)\n"
+    "        {\n"
+    "            o.c0.rgb = lerp(o.c0.rgb, g_sky.Load(int3(int2(i.pos.xy) + g_org.xy - int2(g_fade.zw), 0)).rgb, t);\n"
+    "        }\n"
+    "    }\n"
     "    return o;\n"
     "}\n"
     "PO ps_prim(VO i)\n"
@@ -443,7 +468,7 @@ typedef struct
     float r, g, b;
     float u, v;
     uint32_t tex;  /* tpage x | tpage y << 10 | mode << 20 | flags << 22 */
-    uint32_t clut; /* x | y << 10 */
+    uint32_t clut; /* x | y << 10 | bank << 20 */
     uint32_t twin; /* mask x | mask y << 8 | offset x << 16 | offset y << 24 */
     int16_t lim[4]; /* first and last texel used: u, v, u, v (with FL_ROUND see set_limits) */
     float unit;     /* GpuVertex.es */
@@ -486,6 +511,7 @@ typedef struct
     float col[4];
     int dep[4];
     int org[4];
+    float fade[4];
 } Consts;
 
 #define MAX_VERTS (3 * 131072)
@@ -499,6 +525,13 @@ static ID3D11DeviceContext *ctx;
 static ID3D11Texture2D *vram_tex, *read_tex, *upload_tex, *enc_tex, *staging_tex;
 static ID3D11RenderTargetView *vram_rtv, *enc_rtv, *back_rtv;
 static ID3D11ShaderResourceView *vram_srv, *read_srv, *upload_srv;
+static ID3D11Texture2D *bank_tex; /* psx_bank_load; made for the first */
+static ID3D11ShaderResourceView *bank_srv;
+static ID3D11Texture2D *sky_tex; /* the picture before the first of the scenery (keep_sky) */
+static ID3D11ShaderResourceView *sky_srv;
+static int sky_w, sky_h; /* its size; -1: it cannot be made */
+static D3D11_RECT sky_at;
+static unsigned sky_list; /* the list it is of */
 static ID3D11Texture2D *ms_tex, *flat_tex; /* the picture being drawn, when antialiasing; its samples averaged */
 static ID3D11RenderTargetView *ms_rtv;
 static int ms_w, ms_h;    /* their size; -1: they cannot be made */
@@ -661,7 +694,7 @@ static int create_objects(void)
         UINT quality = 0;
 
         if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(dev, DXGI_FORMAT_R8G8B8A8_UNORM, samples, &quality)) &&
-            quality > 0 && make_ms(psx_wide_width() * scale, 240 * scale))
+            quality > 0 && make_ms(psx_wide_width() * scale, 256 * scale))
         {
             break;
         }
@@ -1053,13 +1086,24 @@ static int ms_begin(const D3D11_RECT *at)
     D3D11_RECT all;
     Consts c;
     int w = at->right - at->left, h = at->bottom - at->top;
+    int had = 0; /* lines of the picture that stay */
 
     if (ms_on && inside(at, &ms_at))
     {
         return 1;
     }
-    ms_resolve();
-    ms_on = 0;
+    /* Blasto draws a picture's first part in 240 lines, and the rest in 256 after a texture
+     * it makes elsewhere. That is the same picture, with more lines: begun again from its
+     * averaged pixels, what is behind would show at every edge between the two parts. */
+    if (ms_on && at->left == ms_at.left && at->top == ms_at.top && at->right == ms_at.right && w <= ms_w && h <= ms_h)
+    {
+        had = ms_at.bottom - ms_at.top;
+    }
+    else
+    {
+        ms_resolve();
+        ms_on = 0;
+    }
     if ((w > ms_w || h > ms_h) && !make_ms(w > ms_w ? w : ms_w, h > ms_h ? h : ms_h))
     {
         psx_log("d3d11: no antialiasing for a picture of %dx%d\n", w, h);
@@ -1072,7 +1116,8 @@ static int ms_begin(const D3D11_RECT *at)
     c.org[1] = at->top;
     set_consts(&c);
     bind_target(ms_rtv, vram_srv, NULL, w, h);
-    all.left = all.top = 0;
+    all.left = 0;
+    all.top = had;
     all.right = w;
     all.bottom = h;
     run_pass(ps_begin, &all);
@@ -1126,6 +1171,10 @@ static void flush(void)
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)vb, 0);
 
     memset(&c, 0, sizeof(c));
+    c.fade[0] = psx_fade_from / 8; /* the level's units: PSX_EXACT_WORLD */
+    c.fade[1] = psx_fade_to / 8;
+    c.fade[2] = (float)sky_at.left;
+    c.fade[3] = (float)sky_at.top;
     if (samples > 1)
     {
         D3D11_RECT at = batch_area();
@@ -1149,6 +1198,8 @@ static void flush(void)
     ID3D11DeviceContext_IASetInputLayout(ctx, layout);
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vb, &stride, &offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 3, 1, &bank_srv);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 4, 1, &sky_srv);
     hides = draw_depths();
     if (hides)
     {
@@ -1262,6 +1313,10 @@ static void need_texels(const GpuState *st, int u0, int u1, int v0, int v1)
     int shift = st->tex_mode == 0 ? 2 : st->tex_mode == 1 ? 1 : 0;
     int x, w;
 
+    if (st->bank != 0)
+    {
+        return;
+    }
     if (u0 < 0 || u1 > 255 || st->tw_mask_x)
     {
         u0 = 0;
@@ -1328,8 +1383,11 @@ static void give_lock(void)
 static Vtx *alloc(const GpuState *st, int blend, int n)
 {
     D3D11_RECT sc = vram_rect(st->clip_x0, st->clip_y0, st->clip_x1 - st->clip_x0 + 1, st->clip_y1 - st->clip_y0 + 1);
-    int to_ms = for_ms(&sc);
+    int to_ms;
     Range *r;
+
+    sc.bottom = sc.bottom < vram_h ? sc.bottom : vram_h;
+    to_ms = for_ms(&sc);
 
     if (nverts + n > MAX_VERTS || nranges == MAX_RANGES || (nverts > 0 && to_ms != batch_ms) ||
         (to_ms && nverts > 0 && (ranges[0].scissor.top >= sc.bottom || ranges[0].scissor.bottom <= sc.top ||
@@ -1382,7 +1440,8 @@ static void words(const GpuState *st, int pass, uint32_t w[3])
 
     w[0] = (uint32_t)(st->tpage_x & 1023) | ((uint32_t)(st->tpage_y & 1023) << 10) | ((uint32_t)(st->tex_mode & 3) << 20) |
            (fl << 22);
-    w[1] = (uint32_t)(st->clut_x & 1023) | ((uint32_t)(st->clut_y & 1023) << 10);
+    w[1] = (uint32_t)(st->clut_x & 1023) | ((uint32_t)(st->clut_y & 1023) << 10) | ((uint32_t)st->bank << 20) |
+           (st->fades && sky_w > 0 ? 1u << 24 : 0);
     w[2] = (uint32_t)(st->tw_mask_x & 255) | ((uint32_t)(st->tw_mask_y & 255) << 8) | ((uint32_t)(st->tw_off_x & 255) << 16) |
            ((uint32_t)(st->tw_off_y & 255) << 24);
 }
@@ -1879,6 +1938,53 @@ static void join_tiles(void)
     }
 }
 
+/* The game draws from far to near: before the first of the scenery there is only the sky.
+ * What is far fades into this copy of it, not into what was drawn since, as every polygon
+ * behind another and the edges between them would show. */
+static void keep_sky(const GpuState *st)
+{
+    ID3D11ShaderResourceView *none = NULL;
+    D3D11_RECT at = vram_rect(st->clip_x0, st->clip_y0, st->clip_x1 - st->clip_x0 + 1, st->clip_y1 - st->clip_y0 + 1);
+    D3D11_BOX box;
+    int w, h;
+
+    at.bottom = at.bottom < vram_h ? at.bottom : vram_h;
+    if (sky_w < 0 || (sky_list == list_no && inside(&at, &sky_at)))
+    {
+        return;
+    }
+    flush();
+    ms_resolve();
+    w = at.right - at.left;
+    h = at.bottom - at.top;
+    if (w > sky_w || h > sky_h)
+    {
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 4, 1, &none);
+        if (sky_srv != NULL) ID3D11ShaderResourceView_Release(sky_srv);
+        if (sky_tex != NULL) ID3D11Texture2D_Release(sky_tex);
+        sky_srv = NULL;
+        sky_tex = NULL;
+        sky_w = w > sky_w ? w : sky_w;
+        sky_h = h > sky_h ? h : sky_h;
+        if (!make_texture(sky_w, sky_h, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &sky_tex) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)sky_tex, NULL, &sky_srv)))
+        {
+            psx_log("d3d11: no copy of the sky (%dx%d)\n", sky_w, sky_h);
+            sky_w = -1;
+            return;
+        }
+    }
+    sky_at = at;
+    sky_list = list_no;
+    box.left = at.left;
+    box.top = at.top;
+    box.front = 0;
+    box.right = at.right;
+    box.bottom = at.bottom;
+    box.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)sky_tex, 0, 0, 0, 0, (ID3D11Resource *)vram_tex, 0, &box);
+}
+
 void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, const GpuVertex *c)
 {
     int64_t area = (int64_t)(b->x - a->x) * (c->y - a->y) - (int64_t)(b->y - a->y) * (c->x - a->x);
@@ -1918,7 +2024,15 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
     {
         return;
     }
+    if (st->fades && a->ez >= psx_fade_to && b->ez >= psx_fade_to && c->ez >= psx_fade_to)
+    {
+        return; /* nothing left of it */
+    }
     take_lock();
+    if (st->fades)
+    {
+        keep_sky(st);
+    }
     if (st->textured)
     {
         int v0 = MIN3(a->v, b->v, c->v), v1 = MAX3(a->v, b->v, c->v);
@@ -2173,6 +2287,31 @@ void d3d_load(int x, int y, int w, int h, const uint16_t *src)
     la.src = src;
     la.pitch = w;
     pieces(x, y, w, h, load_piece, &la);
+    LeaveCriticalSection(&lock);
+}
+
+void d3d_bank_load(int bank, int x, int y, int w, int h, const void *src)
+{
+    D3D11_BOX box;
+
+    EnterCriticalSection(&lock);
+    if (bank_tex == NULL &&
+        (!make_texture(1024, 512 * PSX_BANKS, 1, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &bank_tex) ||
+         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)bank_tex, NULL, &bank_srv))))
+    {
+        psx_log("d3d11: cannot create the texture banks\n");
+    }
+    if (bank_srv != NULL && bank >= 1 && bank <= PSX_BANKS && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512)
+    {
+        flush(); /* what is to be drawn with what was there */
+        box.left = x;
+        box.top = (bank - 1) * 512 + y;
+        box.front = 0;
+        box.right = x + w;
+        box.bottom = box.top + h;
+        box.back = 1;
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)bank_tex, 0, &box, src, w * 2, 0);
+    }
     LeaveCriticalSection(&lock);
 }
 

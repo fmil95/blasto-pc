@@ -3,6 +3,7 @@
  * when the hardware renderer is chosen and Direct3D 11 starts - and passes
  * the renderer interface (psx_internal.h) on to it.
  */
+#include "psxpc.h"
 #include "psx_internal.h"
 
 static int hw;
@@ -79,6 +80,12 @@ void render_load(int x, int y, int w, int h, const uint16_t *src)
         d3d_load(x, y, w, h, src);
     else
         soft_load(x, y, w, h, src);
+}
+
+PSXAPI void psx_bank_load(int bank, int x, int y, int w, int h, const void *data)
+{
+    if (hw)
+        d3d_bank_load(bank, x, y, w, h, data);
 }
 
 void render_store(int x, int y, int w, int h, uint16_t *dst)

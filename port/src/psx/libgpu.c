@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "libgpu.h"
+#include "psxpc.h"
 #include "psx_internal.h"
 
 /* ---- state ------------------------------------------------------------- */
@@ -177,6 +178,8 @@ static int cmd_polygon(const uint32_t *w)
     int n = quad ? 4 : 3;
     GpuVertex v[4];
     int i, k = 0, exact = 0, fixed;
+    int bank = 0;
+    uint32_t clut = 0;
     int known[4], known_n = 0, by_x = 0, by_y = 0;
     uint32_t word;
     PsxExact at[4], e;
@@ -209,7 +212,7 @@ static int cmd_polygon(const uint32_t *w)
             v[i].ey = e.y + draw_ofs_y;
             v[i].ez = e.z;
             at[i] = e;
-            e.scale &= ~PSX_EXACT_FIXED;
+            e.scale &= ~(PSX_EXACT_FIXED | PSX_EXACT_FADES);
             v[i].es = e.scale > PSX_EXACT_BEHIND ? -(float)(1 << (e.scale - PSX_EXACT_BEHIND - 1)) : e.scale > 0 ? (float)(1 << (e.scale - 1)) : 0;
             exact++;
         }
@@ -220,9 +223,11 @@ static int cmd_polygon(const uint32_t *w)
             if (i == 0)
             {
                 set_clut(w[k] >> 16);
+                clut = w[k] >> 16;
             }
             else if (i == 1)
             {
+                bank = clut & PSX_BANK_CLUT ? (int)(w[k] >> (16 + PSX_BANK_SHIFT)) : 0;
                 set_tpage((tpage_bits & ~0x9FF) | ((w[k] >> 16) & 0x9FF));
             }
             k++;
@@ -237,6 +242,7 @@ static int cmd_polygon(const uint32_t *w)
         }
     }
     s = st;
+    s.bank = bank;
     s.textured = textured;
     s.raw = textured && (op & 0x01);
     s.gouraud = gouraud;
@@ -252,6 +258,7 @@ static int cmd_polygon(const uint32_t *w)
     {
         trace_count(s.exact ? TR_EXACT : TR_ROUNDED, 1);
     }
+    s.fades = s.exact && (at[0].scale & PSX_EXACT_FADES) != 0;
     fixed = s.exact && (at[0].scale & PSX_EXACT_FIXED) && v[0].es > 0;
     if (s.exact || poly_ok(&v[0], &v[1], &v[2]))
     {

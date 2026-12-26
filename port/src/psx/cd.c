@@ -685,15 +685,20 @@ CdlFILE *CdSearchFile(CdlFILE *fp, char *name)
 PSXAPI int psx_read_disc_file(const char *name, uint32_t offset, void *dst, uint32_t size)
 {
     CdlFILE file;
-    uint8_t data[2048];
-    uint8_t *out = dst;
-    int lba;
 
     if (CdSearchFile(&file, (char *)name) == NULL || offset + size > file.size)
     {
         return 0;
     }
-    lba = CdPosToInt(&file.pos) + (int)(offset / 2048);
+    return psx_read_disc_at(CdPosToInt(&file.pos), offset, dst, size);
+}
+
+PSXAPI int psx_read_disc_at(int lba, uint32_t offset, void *dst, uint32_t size)
+{
+    uint8_t data[2048];
+    uint8_t *out = dst;
+
+    lba += (int)(offset / 2048);
     offset %= 2048;
     while (size > 0)
     {
