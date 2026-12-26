@@ -183,6 +183,11 @@ PSXAPI void psx_tween_camera(const void *matrix, int x, int y, int z)
     psx_gte_middle(to_middle[0].m);
 }
 
+PSXAPI void psx_tween_none(void)
+{
+    cam.middle = 0;
+}
+
 PSXAPI int psx_tween_enabled(void)
 {
     return psx_fps60;

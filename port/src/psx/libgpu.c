@@ -50,8 +50,11 @@ int psx_gpu_switch_drawing(void)
 static void (*drawsync_cb)(void);
 static volatile int drawsync_pending;
 
+static void middle_off(void);
+
 void psx_gpu_reset(void)
 {
+    middle_off();
     drawsync_cb = NULL;
     drawsync_pending = 0;
 }
@@ -558,6 +561,12 @@ static void draw_list(u_long *p)
 enum { MID_NONE, MID_WAITS, MID_SHOWN };
 static volatile long mid_state;
 static DISPENV mid_disp;
+
+static void middle_off(void)
+{
+    _InterlockedExchange(&mid_state, MID_NONE);
+}
+
 static long mid_since; /* the blank the game's own switch was at */
 
 static void draw_middle(u_long *p)
@@ -684,7 +693,7 @@ DRAWENV *GetDrawEnv(DRAWENV *env)
 
 DISPENV *PutDispEnv(DISPENV *env)
 {
-    _InterlockedExchange(&mid_state, MID_NONE);
+    middle_off();
     mid_since = psx_ticks;
     psx_tween_step();
     disp = *env;

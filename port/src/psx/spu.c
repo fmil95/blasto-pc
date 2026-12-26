@@ -90,6 +90,12 @@ static uint32_t cd_rate = 37800;
 static int16_t cd_vol_l, cd_vol_r = 0;
 static int cd_mute;
 
+/* The drive sends its sound a sector at a time, each just as the one before ends: played at
+ * once, one that comes a few milliseconds late leaves a hole, heard as a click. So the first
+ * after a silence waits this many output frames (40 ms), and the rest have that long to come. */
+#define CD_RESERVE (44100 * 40 / 1000)
+static int cd_wait;
+
 static void gauss_init(void);
 
 static void lock_init(void)
@@ -546,7 +552,11 @@ void spu_render(int16_t *out, int frames)
         }
 
         /* CD input */
-        if (cd_read != cd_write)
+        if (cd_wait > 0)
+        {
+            cd_wait--;
+        }
+        else if (cd_read != cd_write)
         {
             uint32_t p = cd_read % CD_RING, q = (cd_read + 1) % CD_RING;
             int32_t fr = cd_frac >> 4; /* 12-bit */
@@ -709,6 +719,10 @@ void spu_cd_input(const int16_t *frames, int count, int rate)
     lock_init();
     LOCK();
     cd_rate = (uint32_t)rate;
+    if (cd_read == cd_write)
+    {
+        cd_wait = CD_RESERVE;
+    }
     /* drop the oldest audio if the ring overflows (the game paused the
      * audio thread, for example) */
     if (cd_write - cd_read + (uint32_t)count > CD_RING)

@@ -117,6 +117,8 @@ PSXAPI void psx_exact_shadow(PsxExact *e, unsigned int word);
 /* 60 FPS (tween.c). Once a step, when the camera is known: its matrix (level to
  * view) and place. */
 PSXAPI void psx_tween_camera(const void *matrix, int x, int y, int z);
+/* No picture halfway to this step after all. */
+PSXAPI void psx_tween_none(void);
 /* `matrix`, about to be loaded into the GTE or just loaded, places what a and b
  * name: the same names in the step before say where it was. */
 PSXAPI void psx_tween_matrix(const void *matrix, const void *a, int b);
