@@ -119,6 +119,7 @@ typedef struct
     int tpage_x, tpage_y, tex_mode; /* tex_mode: 0 4-bit, 1 8-bit, 2 15-bit */
     int clut_x, clut_y;
     int fades; /* polygons: PSX_EXACT_FADES */
+    int held;  /* polygons: PSX_EXACT_HELD */
     int bank; /* polygons: where both are (psx_bank_load), 0 for VRAM */
     int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y; /* texture window, in pixels */
     int dither;

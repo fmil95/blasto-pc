@@ -215,7 +215,7 @@ static int cmd_polygon(const uint32_t *w)
             v[i].ez = e.z;
             at[i] = e;
             v[i].plane = e.scale == PSX_EXACT_GLOW ? GLOW_SOFT : 0;
-            e.scale &= ~(PSX_EXACT_FIXED | PSX_EXACT_FADES);
+            e.scale &= ~(PSX_EXACT_FIXED | PSX_EXACT_FADES | PSX_EXACT_HELD);
             v[i].es = e.scale > PSX_EXACT_BEHIND ? -(float)(1 << (e.scale - PSX_EXACT_BEHIND - 1)) : e.scale > 0 ? (float)(1 << (e.scale - 1)) : 0;
             exact++;
         }
@@ -262,6 +262,7 @@ static int cmd_polygon(const uint32_t *w)
         trace_count(s.exact ? TR_EXACT : TR_ROUNDED, 1);
     }
     s.fades = s.exact && (at[0].scale & PSX_EXACT_FADES) != 0;
+    s.held = s.exact && (at[0].scale & PSX_EXACT_HELD) != 0;
     fixed = s.exact && (at[0].scale & PSX_EXACT_FIXED) && v[0].es > 0;
     if (s.exact || poly_ok(&v[0], &v[1], &v[2]))
     {

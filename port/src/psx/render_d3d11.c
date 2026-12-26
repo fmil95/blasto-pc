@@ -1530,14 +1530,15 @@ static int clip_box(const GpuState *st, int *x0, int *y0, int *x1, int *y1)
 
 /* Models do not always meet to the last bit: a corner of one may lie on another's
  * edge, rounded to a whole unit. Moves the edges of an exact triangle out by about
- * a unit, so that nothing shows between them. */
+ * a unit, so that nothing shows between them. A unit is a lot of a `held` one
+ * (GpuState), whose corners would become spikes: just enough for a pixel there. */
 #define GROW_UNIT 220.0f /* a unit's size on the screen at a depth of 1 */
 #define GROW_MAX 1.0f   /* of the PS1's pixels */
 #define TURN(v) _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)) /* each corner's next one */
 #define BACK(v) _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)) /* and the one before */
 
 /* the three corners at once */
-static void grow(Vtx *o)
+static void grow(Vtx *o, int held)
 {
     __m128 x = _mm_setr_ps(o[0].x, o[1].x, o[2].x, 0), y = _mm_setr_ps(o[0].y, o[1].y, o[2].y, 0);
     __m128 z = _mm_setr_ps(o[0].z, o[1].z, o[2].z, 1);
@@ -1557,7 +1558,7 @@ static void grow(Vtx *o)
     ny = _mm_mul_ps(dx, _mm_sub_ps(_mm_setzero_ps(), out));
     px = BACK(nx);
     py = BACK(ny);
-    by = _mm_min_ps(_mm_max_ps(_mm_div_ps(_mm_set1_ps(GROW_UNIT), z), _mm_set1_ps(0.5f / scale)), _mm_set1_ps(GROW_MAX));
+    by = _mm_min_ps(_mm_max_ps(_mm_div_ps(_mm_set1_ps(GROW_UNIT), z), _mm_set1_ps(0.5f / scale)), _mm_set1_ps(held ? 0.5f / scale : GROW_MAX));
     d = _mm_add_ps(_mm_set1_ps(1), _mm_add_ps(_mm_mul_ps(px, nx), _mm_mul_ps(py, ny)));
     d = _mm_div_ps(by, _mm_max_ps(d, _mm_set1_ps(0.25f))); /* a sharp corner does not go far */
     _mm_storeu_ps(move, _mm_add_ps(x, _mm_mul_ps(_mm_add_ps(px, nx), d)));
@@ -1643,14 +1644,14 @@ static int beside_layer(uint64_t key, int add)
 }
 
 /* a triangle for the batch, whose vertices are at `o` */
-static __forceinline void add_solid(Vtx *o)
+static __forceinline void add_solid(Vtx *o, int held)
 {
     solids[nsolids].at = (int)(o - verts);
     solids[nsolids].bits[0] = corner_bits(&o[0]);
     solids[nsolids].bits[1] = corner_bits(&o[1]);
     solids[nsolids].bits[2] = corner_bits(&o[2]);
     nsolids++;
-    grow(o);
+    grow(o, held);
 }
 
 static void add_layer(Vtx *o)
@@ -2108,7 +2109,7 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
             }
             else if (front)
             {
-                add_solid(o);
+                add_solid(o, st->held);
             }
         }
         set_limits(st, o, 3, MIN3(a->u, b->u, c->u), MIN3(a->v, b->v, c->v), MAX3(a->u, b->u, c->u), MAX3(a->v, b->v, c->v));

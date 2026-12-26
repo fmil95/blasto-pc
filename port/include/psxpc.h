@@ -76,6 +76,7 @@ PSXAPI void psx_exact_scale(int scale);
 #define PSX_EXACT_BEHIND 32 /* added for what whatever is nearer hides, even if only by a little */
 #define PSX_EXACT_FIXED 64 /* added for what holds still, where only what lies in the plane of something nearer may be over it */
 #define PSX_EXACT_FADES 16 /* added for what goes over into the sky, at psx_exact_fade's distances */
+#define PSX_EXACT_HELD 8 /* added for what is held right in front of the camera: a tiny model, whose units are not the level's */
 #define PSX_EXACT_GLOW 97 /* of a light, instead: what is nearer hides it, little by little (psx_exact_glow) */
 #define PSX_EXACT_WORLD 4 /* of what is no model: the level's own units, 8 for one of depth */
 /* The depths where PSX_EXACT_FADES begins and is complete: nothing is left there but what
