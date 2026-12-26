@@ -153,6 +153,8 @@ static void set_uv(GpuVertex *v, uint32_t w)
     v->v = (uint8_t)(w >> 8);
 }
 
+#define GLOW_SOFT 12.0f /* a light's glow is gone behind what is this much nearer; 8 of the level's units each */
+
 /* Polygons wider than 1023 or taller than 511 pixels are not drawn. */
 static int poly_ok(const GpuVertex *a, const GpuVertex *b, const GpuVertex *c)
 {
@@ -212,6 +214,7 @@ static int cmd_polygon(const uint32_t *w)
             v[i].ey = e.y + draw_ofs_y;
             v[i].ez = e.z;
             at[i] = e;
+            v[i].plane = e.scale == PSX_EXACT_GLOW ? GLOW_SOFT : 0;
             e.scale &= ~(PSX_EXACT_FIXED | PSX_EXACT_FADES);
             v[i].es = e.scale > PSX_EXACT_BEHIND ? -(float)(1 << (e.scale - PSX_EXACT_BEHIND - 1)) : e.scale > 0 ? (float)(1 << (e.scale - 1)) : 0;
             exact++;

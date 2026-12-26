@@ -20,6 +20,11 @@
  *   skip_intros=0 | 1 | 2: start with the intros, at the main menu, or in a game
  *   episode=N: that game's episode, by the game's number; -1 for the beginning
  *   mouse_aim=0 | 1: the mouse aims and turns the player all the time, not only in the aiming mode
+ *   crosshair_size=0..200: the crosshair's size in percent; 0 for none
+ *   no_fall_damage=0 | 1: falling from high up does not hurt (falling into the void still kills)
+ *   no_one_shots=0 | 1: the aliens' charged shots take half of the health, not all of it
+ *   keep_weapon=0 | 1: the special weapon stays after dying, until the next level
+ *   long_invincibility=0 | 1: nothing hurts for twice as long after dying
  * and those of the controls (controls.c, ../psx/binds.c).
  * Every other line of the file is kept as it is.
  */
@@ -59,6 +64,11 @@ enum
     ID_SKIP,
     ID_EPISODE,
     ID_MOUSE_AIM,
+    ID_CROSSHAIR,
+    ID_NO_FALL,
+    ID_NO_ONE_SHOTS,
+    ID_KEEP_WEAPON,
+    ID_INVINCIBILITY,
     ID_UPDATE,
     ID_PLAY
 };
@@ -120,6 +130,21 @@ static char exe_dir[MAX_PATH];
 
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
 static HWND dither_check, vsync_check, stable_check, mouse_aim_check;
+static HWND crosshair_slider, crosshair_text;
+/* the options that are off at first */
+static const struct
+{
+    int id;
+    const char *key, *name;
+} cheats[] = {
+    {ID_NO_FALL, "no_fall_damage", "Remove fall damage"},
+    {ID_NO_ONE_SHOTS, "no_one_shots", "Disable one-shotting aliens"},
+    {ID_KEEP_WEAPON, "keep_weapon", "Keep Special Weapon when respawning"},
+    {ID_INVINCIBILITY, "long_invincibility", "Longer invincibility after dying"},
+};
+#define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
+static HWND cheat_checks[CHEATS];
+#define CROSSHAIR_STEP 10 /* percent */
 static HWND skip_box, episode_box;
 static HWND version_text, update_button, play_button;
 static int starting; /* the game was started and its window is not there yet */
@@ -233,12 +258,43 @@ static int skip_to_game(void)
     return SendMessageA(skip_box, CB_GETCURSEL, 0, 0) == SKIP_TO_GAME;
 }
 
+static int crosshair_size(void)
+{
+    return (int)SendMessageA(crosshair_slider, TBM_GETPOS, 0, 0) * CROSSHAIR_STEP;
+}
+
+static void show_crosshair_size(void)
+{
+    char text[16];
+
+    snprintf(text, sizeof(text), crosshair_size() ? "%d%%" : "None", crosshair_size());
+    SetWindowTextA(crosshair_text, text);
+}
+
+/* Is it the line of one of the cheats[]? */
+static int is_cheat(const char *line)
+{
+    int i;
+
+    for (i = 0; i < CHEATS; i++)
+    {
+        size_t len = strlen(cheats[i].key);
+
+        if (strncmp(line, cheats[i].key, len) == 0 && line[len] == '=')
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int ini_save(const char *disc, const char *display, const char *resolution, const char *renderer,
                     const char *scale_key)
 {
     static char text[64 * 1024];
     char line[1024];
     size_t len = 0;
+    int i;
     FILE *f = fopen(ini_path, "r");
 
     text[0] = 0;
@@ -253,7 +309,8 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
                 strncmp(line, "scaling=", 8) == 0 || strncmp(line, "filter=", 7) == 0 ||
                 strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0 ||
                 strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
-                strncmp(line, "fps_limit=", 10) == 0 || strncmp(line, "mouse_aim=", 10) == 0)
+                strncmp(line, "fps_limit=", 10) == 0 || strncmp(line, "mouse_aim=", 10) == 0 ||
+                strncmp(line, "crosshair_size=", 15) == 0 || is_cheat(line))
             {
                 continue;
             }
@@ -287,6 +344,11 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
             picked(antialias_box, antialias_keys), checked(stable_check));
     fprintf(f, "fps_limit=%s\n", picked(fps_box, fps_keys));
     fprintf(f, "mouse_aim=%d\n", checked(mouse_aim_check));
+    fprintf(f, "crosshair_size=%d\n", crosshair_size());
+    for (i = 0; i < CHEATS; i++)
+    {
+        fprintf(f, "%s=%d\n", cheats[i].key, checked(cheat_checks[i]));
+    }
     fprintf(f, "skip_intros=%s\n", picked(skip_box, skip_keys));
     {
         int e = (int)SendMessageA(episode_box, CB_GETCURSEL, 0, 0);
@@ -420,6 +482,18 @@ static void fill_controls(void)
     SendMessageA(stable_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
     ini_get("mouse_aim", value, sizeof(value));
     SendMessageA(mouse_aim_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
+    for (i = 0; i < CHEATS; i++)
+    {
+        ini_get(cheats[i].key, value, sizeof(value));
+        SendMessageA(cheat_checks[i], BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    ini_get("crosshair_size", value, sizeof(value));
+    SendMessageA(crosshair_slider, TBM_SETRANGE, FALSE, MAKELPARAM(0, 200 / CROSSHAIR_STEP));
+    SendMessageA(crosshair_slider, TBM_SETPAGESIZE, 0, 2);
+    SendMessageA(crosshair_slider, TBM_SETTICFREQ, 100 / CROSSHAIR_STEP, 0);
+    SendMessageA(crosshair_slider, TBM_SETPOS, TRUE,
+                 value[0] != 0 ? (atoi(value) + CROSSHAIR_STEP / 2) / CROSSHAIR_STEP : 100 / CROSSHAIR_STEP);
+    show_crosshair_size();
 
     /* these two on unless blasto.ini says 0 */
     ini_get("dither", value, sizeof(value));
@@ -664,7 +738,7 @@ static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int
 }
 
 #define WIDTH   500
-#define HEIGHT  590
+#define HEIGHT  642
 #define GROUP_W (WIDTH - 24)
 
 static void create_controls(HWND hwnd)
@@ -672,6 +746,7 @@ static void create_controls(HWND hwnd)
     const DWORD combo = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
     const int lx = 24, cx = 120, cw = 356, row = 34;
     int y = 40;
+    int i;
 
     add(hwnd, "BUTTON", "Video", BS_GROUPBOX, 12, 10, GROUP_W, 340, 0);
     add(hwnd, "STATIC", "Renderer", SS_LEFT, lx, y + 4, 90, 20, 0);
@@ -702,7 +777,7 @@ static void create_controls(HWND hwnd)
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 200, y + 2, 90, 20, ID_VSYNC);
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 376, y + 2, 100, 20, ID_DITHER);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 168, 0);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 220, 0);
     add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
     add(hwnd, "BUTTON", "Keyboard and Mouse", BS_PUSHBUTTON | WS_TABSTOP, cx, 385, 174, 25, ID_KEYS);
     add(hwnd, "BUTTON", "Joystick", BS_PUSHBUTTON | WS_TABSTOP, cx + 182, 385, 174, 25, ID_JOYSTICK);
@@ -710,11 +785,19 @@ static void create_controls(HWND hwnd)
     skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 420, cw, 200, ID_SKIP);
     add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 458, 90, 20, 0);
     episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 454, cw, 340, ID_EPISODE);
-    mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 300, 20, ID_MOUSE_AIM);
+    mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 192, 20, ID_MOUSE_AIM);
+    add(hwnd, "STATIC", "Crosshair size", SS_LEFT, 226, 494, 80, 20, 0);
+    crosshair_slider = add(hwnd, TRACKBAR_CLASSA, "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 306, 488, 134, 28, ID_CROSSHAIR);
+    crosshair_text = add(hwnd, "STATIC", "", SS_RIGHT, 440, 494, 38, 20, 0);
+    for (i = 0; i < CHEATS; i++) /* two a row */
+    {
+        cheat_checks[i] = add(hwnd, "BUTTON", cheats[i].name, BS_AUTOCHECKBOX | WS_TABSTOP, i % 2 ? 262 : lx, 520 + i / 2 * 26,
+                              i % 2 ? 214 : 232, 20, cheats[i].id);
+    }
 
-    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 552, 200, 18, 0);
-    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 546, 90, 28, ID_UPDATE);
-    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 546, 90, 28, ID_PLAY);
+    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 604, 200, 18, 0);
+    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 598, 90, 28, ID_UPDATE);
+    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 598, 90, 28, ID_PLAY);
     fill_controls();
 }
 
@@ -766,6 +849,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     DestroyWindow(hwnd);
                     break;
             }
+            return 0;
+        case WM_HSCROLL:
+            show_crosshair_size();
             return 0;
         case WM_UPDATE:
             on_update(hwnd, (int)wp, (int)lp);

@@ -260,7 +260,7 @@ static void anchor(const void *p, int n, int stride, float dx, float dy)
     }
 }
 
-#define SHADOW_Z    4096.0f /* the shadow's picture is flat: any depth, the same for all of it */
+#define SHADOW_Z    4096.0f /* of what is flat, as the shadow's picture: any depth, the same for all of it */
 #define ANCHOR_MOVE 160 /* pixels in half a step */
 
 void psx_tween_anchor(const void *p, int n, int stride, const void *src)
@@ -285,6 +285,77 @@ void psx_tween_anchor(const void *p, int n, int stride, const void *src)
     {
         anchor(p, n, stride, e.mx - e.x, e.my - e.y);
     }
+}
+
+void psx_exact_glow(const void *p, int n, int stride, const void *src, int times)
+{
+    PsxExact e;
+    float dx = 0, dy = 0, rest_x, rest_y;
+    int i;
+
+    if (psx_exact_draw)
+    {
+        psx_exact_load(src, *(const uint32_t *)src, &e);
+    }
+    if (!psx_exact_draw || !e.ok || e.z < times * 8)
+    {
+        psx_tween_anchor(p, n, stride, src);
+        return;
+    }
+    if (psx_gte_seen(e.z) && psx_gte_seen(e.mz) && e.mx - e.x < ANCHOR_MOVE && e.x - e.mx < ANCHOR_MOVE &&
+        e.my - e.y < ANCHOR_MOVE && e.y - e.my < ANCHOR_MOVE)
+    {
+        dx = e.mx - e.x;
+        dy = e.my - e.y;
+    }
+    else
+    {
+        e.mz = e.z;
+    }
+    e.z /= times * 8; /* the level's units, as PSX_EXACT_WORLD has them */
+    e.mz /= times * 8;
+    e.scale = PSX_EXACT_GLOW;
+    /* what the point's word dropped */
+    rest_x = e.x - (int16_t)e.word;
+    rest_y = e.y - (int16_t)(e.word >> 16);
+    if (!(rest_x > -2 && rest_x < 2 && rest_y > -2 && rest_y < 2))
+    {
+        rest_x = rest_y = 0;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const uint32_t *w = (const uint32_t *)((const char *)p + i * stride);
+
+        e.word = *w;
+        e.x = (int16_t)*w + rest_x;
+        e.y = (int16_t)(*w >> 16) + rest_y;
+        e.mx = e.x + dx;
+        e.my = e.y + dy;
+        psx_exact_store(w, *w, &e);
+    }
+}
+
+void psx_exact_at(const void *p, float x, float y, float mx, float my)
+{
+    PsxExact e;
+
+    if (!psx_exact_draw)
+    {
+        if (psx_fps60)
+        {
+            anchor(p, 1, 4, mx - x, my - y);
+        }
+        return;
+    }
+    e.x = x;
+    e.y = y;
+    e.mx = mx;
+    e.my = my;
+    e.z = e.mz = SHADOW_Z;
+    e.word = *(const uint32_t *)p;
+    e.scale = 0;
+    e.ok = 1;
+    psx_exact_store(p, e.word, &e);
 }
 
 /* A model's shadow is its polygons drawn into a picture of their own (gtedraw.s), around the model. */

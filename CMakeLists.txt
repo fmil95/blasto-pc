@@ -115,6 +115,7 @@ add_overlay(blasto BLASTO
     ${blasto_gte}
     ${blasto_refs}
     ${PORT}/src/overlay/scenery.c
+    ${PORT}/src/overlay/aim.c
 )
 
 # ---- blasto.exe: the host ---------------------------------------------------

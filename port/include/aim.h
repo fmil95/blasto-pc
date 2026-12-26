@@ -1,0 +1,23 @@
+#ifndef AIM_H
+#define AIM_H
+
+/* aim.c: the crosshair, and what is in the way of a line; the launcher's options for an easier game. */
+
+/* Draws the crosshair where the player's shots go, when the player is free to
+ * shoot outside the aiming mode, which has a reticle of its own. */
+void pc_crosshair(void);
+/* Is there a floor somewhere below? */
+s32 pc_floor_below(s32 x, s32 y, s32 z);
+/* "Remove fall damage" (no_fall_damage=1 in blasto.ini) */
+s32 pc_no_fall_damage(void);
+/* The player is back after dying: func_8008B584, but for "Keep Special Weapon when respawning"
+ * (keep_weapon=1), and the start of "Longer invincibility after dying" (long_invincibility=1) */
+void pc_respawned(void);
+/* The latter, each step after the scripts */
+void pc_invincibility(void);
+/* "Disable one-shotting aliens" (no_one_shots=1): what a charged shot takes, of what it would */
+s32 pc_charged_damage(s32 damage);
+/* actor.c: how far up the mouse aims, 0x1000 a turn; 0 when it does not */
+s32 pc_mouse_elevation(void);
+
+#endif

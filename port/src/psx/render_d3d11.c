@@ -156,7 +156,7 @@ static const char shader_src[] =
     "{\n"
     "    VO o = vs_prim(i);\n"
     "    o.pos.z = abs(i.unit);\n"
-    "    if (i.unit == 0.0 || ((i.tex >> 22) & 4u) != 0u)\n"
+    "    if (i.unit == 0.0 || i.unit < 0.0 && i.plane > 0.0 || ((i.tex >> 22) & 4u) != 0u)\n"
     "    {\n"
     "        o.pos = float4(0.0, 0.0, -1.0, 1.0);\n"
     "    }\n"
@@ -381,8 +381,36 @@ static const char shader_src[] =
     "    }\n"
     "    return o;\n"
     "}\n"
+    "/* How much of a glow is seen: it goes away behind what is nearer than its light, over i.plane of depth. */\n"
+    "float glow(VO i)\n"
+    "{\n"
+    "    int2 p = int2(i.pos.xy) + g_org.xy - g_dep.xy;\n"
+    "    float2 far = float2(-i.depth - GLOW_NEAR, i.plane);\n"
+    "#if SAMPLES > 1\n"
+    "    float sum = 0.0;\n"
+    "    [unroll] for (int k = 0; k < SAMPLES; k++)\n"
+    "    {\n"
+    "        sum += saturate(1.0 - (far.x - 1.0 / max(g_depth.Load(p, k), 0.00001)) / far.y);\n"
+    "    }\n"
+    "    return sum / float(SAMPLES);\n"
+    "#else\n"
+    "    return saturate(1.0 - (far.x - 1.0 / max(g_depth.Load(int3(p, 0)), 0.00001)) / far.y);\n"
+    "#endif\n"
+    "}\n"
     "PO ps_prim(VO i)\n"
     "{\n"
+    "    if (g_dep.z != 0 && i.depth < 0.0 && i.plane > 0.0)\n"
+    "    {\n"
+    "        float seen = glow(i);\n"
+    "        if (seen <= 0.0)\n"
+    "        {\n"
+    "            discard;\n"
+    "        }\n"
+    "        PO o = prim(i);\n"
+    "        o.c0 *= seen;\n"
+    "        o.c1 = lerp(float4(1.0, 1.0, 1.0, 1.0), o.c1, seen);\n"
+    "        return o;\n"
+    "    }\n"
     "    if (g_dep.z != 0 && i.depth != 0.0 && hidden(i))\n"
     "    {\n"
     "        discard;\n"
@@ -576,7 +604,7 @@ static ID3DBlob *compile(const char *entry, const char *target)
     char lines[16], mask[16], count[16];
     /* how far behind counts as clearly: a 30th more, and 8 units; and how far off its plane, for what holds still */
     const D3D_SHADER_MACRO defs[] = {{"VRAM_H", lines}, {"VRAM_YMASK", mask}, {"SAMPLES", count},
-                                     {"NEAR_ENOUGH", "(30.0 / 31.0)"}, {"NEAR_UNITS", "8.0"}, {"PLANE_UNITS", "1.0"}, {NULL, NULL}};
+                                     {"NEAR_ENOUGH", "(30.0 / 31.0)"}, {"NEAR_UNITS", "8.0"}, {"PLANE_UNITS", "1.0"}, {"GLOW_NEAR", "12.0"}, {NULL, NULL}};
     HRESULT hr;
 
     snprintf(lines, sizeof(lines), "%d", psx_vram_h);
@@ -2074,7 +2102,7 @@ void d3d_triangle(const GpuState *st, const GpuVertex *a, const GpuVertex *b, co
                 o[k].oy = o[k].y;
             }
             depths += in[0]->es != 0;
-            if (st->semi)
+            if (st->semi || (a->es < 0 && a->plane > 0))
             {
                 add_layer(o);
             }
