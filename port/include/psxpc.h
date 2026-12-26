@@ -107,7 +107,10 @@ PSXAPI void psx_exact_mfc2(int r, PsxExact *e);
 PSXAPI void psx_exact_mtc2(int r, const PsxExact *e);
 /* SXY2 is the middle of the edge between the vertices stored at a and b. */
 PSXAPI void psx_exact_middle(const void *a, const void *b);
-
+/* The vertex just projected is at x, y in the shadow's picture, seen from above. */
+PSXAPI void psx_exact_shadow_at(int x, int y);
+/* `word` places the vertex e in that picture, by half its x and an eighth of its depth: e becomes that place. */
+PSXAPI void psx_exact_shadow(PsxExact *e, unsigned int word);
 
 /* 60 FPS (tween.c). Once a step, when the camera is known: its matrix (level to
  * view) and place. */

@@ -89,7 +89,7 @@ static void set_texwindow(uint32_t w)
 static DRAWENV cur_draw;
 
 /* While a list is drawn into it: what the list says of the frame's buffer goes to the
- * halfway picture's. What it draws elsewhere (a shadow's texture) stays as it is. */
+ * halfway picture's. What it draws elsewhere (a shadow's texture) stays there. */
 static struct
 {
     int on, inside; /* inside: it is drawing into the buffer */
@@ -114,7 +114,7 @@ static void mid_place(void)
 static int corner(const uint32_t *p, PsxExact *e, uint32_t *word)
 {
     *word = *p;
-    if (mid.on && mid.inside)
+    if (mid.on)
     {
         return psx_exact_middle_word(p, *p, e, word);
     }

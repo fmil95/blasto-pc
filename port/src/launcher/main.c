@@ -19,6 +19,7 @@
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
  *   skip_intros=0 | 1 | 2: start with the intros, at the main menu, or in a game
  *   episode=N: that game's episode, by the game's number; -1 for the beginning
+ *   mouse_aim=0 | 1: the mouse aims and turns the player all the time, not only in the aiming mode
  * and those of the controls (controls.c, ../psx/binds.c).
  * Every other line of the file is kept as it is.
  */
@@ -57,6 +58,7 @@ enum
     ID_JOYSTICK,
     ID_SKIP,
     ID_EPISODE,
+    ID_MOUSE_AIM,
     ID_UPDATE,
     ID_PLAY
 };
@@ -117,7 +119,7 @@ static char exe_dir[MAX_PATH];
 #define TITLE "Blasto"
 
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
-static HWND dither_check, vsync_check, stable_check;
+static HWND dither_check, vsync_check, stable_check, mouse_aim_check;
 static HWND skip_box, episode_box;
 static HWND version_text, update_button, play_button;
 static int starting; /* the game was started and its window is not there yet */
@@ -251,7 +253,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
                 strncmp(line, "scaling=", 8) == 0 || strncmp(line, "filter=", 7) == 0 ||
                 strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0 ||
                 strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
-                strncmp(line, "fps_limit=", 10) == 0)
+                strncmp(line, "fps_limit=", 10) == 0 || strncmp(line, "mouse_aim=", 10) == 0)
             {
                 continue;
             }
@@ -284,6 +286,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     fprintf(f, "scaling=%s\nfilter=%s\nantialias=%s\nstable_geometry=%d\n", picked(scaling_box, scaling_keys), picked(filter_box, filter_keys),
             picked(antialias_box, antialias_keys), checked(stable_check));
     fprintf(f, "fps_limit=%s\n", picked(fps_box, fps_keys));
+    fprintf(f, "mouse_aim=%d\n", checked(mouse_aim_check));
     fprintf(f, "skip_intros=%s\n", picked(skip_box, skip_keys));
     {
         int e = (int)SendMessageA(episode_box, CB_GETCURSEL, 0, 0);
@@ -415,6 +418,8 @@ static void fill_controls(void)
 
     ini_get("stable_geometry", value, sizeof(value));
     SendMessageA(stable_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
+    ini_get("mouse_aim", value, sizeof(value));
+    SendMessageA(mouse_aim_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
 
     /* these two on unless blasto.ini says 0 */
     ini_get("dither", value, sizeof(value));
@@ -659,7 +664,7 @@ static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int
 }
 
 #define WIDTH   500
-#define HEIGHT  562
+#define HEIGHT  590
 #define GROUP_W (WIDTH - 24)
 
 static void create_controls(HWND hwnd)
@@ -697,7 +702,7 @@ static void create_controls(HWND hwnd)
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 200, y + 2, 90, 20, ID_VSYNC);
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 376, y + 2, 100, 20, ID_DITHER);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 140, 0);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 168, 0);
     add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
     add(hwnd, "BUTTON", "Keyboard and Mouse", BS_PUSHBUTTON | WS_TABSTOP, cx, 385, 174, 25, ID_KEYS);
     add(hwnd, "BUTTON", "Joystick", BS_PUSHBUTTON | WS_TABSTOP, cx + 182, 385, 174, 25, ID_JOYSTICK);
@@ -705,10 +710,11 @@ static void create_controls(HWND hwnd)
     skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 420, cw, 200, ID_SKIP);
     add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 458, 90, 20, 0);
     episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 454, cw, 340, ID_EPISODE);
+    mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 300, 20, ID_MOUSE_AIM);
 
-    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 524, 200, 18, 0);
-    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 518, 90, 28, ID_UPDATE);
-    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 518, 90, 28, ID_PLAY);
+    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 552, 200, 18, 0);
+    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 546, 90, 28, ID_UPDATE);
+    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 546, 90, 28, ID_PLAY);
     fill_controls();
 }
 

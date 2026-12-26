@@ -26,8 +26,8 @@ the CPU does:
   stable 3D in a table of its own (blasto_pc.c);
 - the registers that carry projected vertices (XY_REGS) each have an
   `x_...` beside them with the vertex's exact position (exact.c), carried
-  along where the vertex is loaded, stored, moved to or from the GTE, or
-  shifted;
+  along where the vertex is loaded, stored, moved to or from the GTE,
+  shifted, or put into the shadow's picture;
 - the screen's left and right edges, where polygons being split are left
   out, move by pc_cull (blasto_pc.c) with Hor+ and 60 FPS;
 - ordering-table links made from a primitive's address (`and rd, prim,
@@ -399,6 +399,8 @@ def emit_xy(ins, out):
         return f"{out} psx_exact_mfc2({a[1][1:]}, &x_{d});"
     if ins.op == "mtc2" and a[1] in SXY:
         return f"{out} psx_exact_mtc2({a[1][1:]}, &x_{d});"
+    if ins.op == "or" and a[1:] == ["$v0", "$v1"]:  # its place in the shadow's picture
+        return f"{out} psx_exact_shadow(&x_{d}, {d});"
     if ins.op == "addu" and a[1] == a[0] and a[2] != "$zero":
         return f"ld_ = {d}; {out} psx_exact_move(&x_{d}, ld_, {d});"
     return out

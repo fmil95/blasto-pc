@@ -260,6 +260,7 @@ static void anchor(const void *p, int n, int stride, float dx, float dy)
     }
 }
 
+#define SHADOW_Z    4096.0f /* the shadow's picture is flat: any depth, the same for all of it */
 #define ANCHOR_MOVE 160 /* pixels in half a step */
 
 void psx_tween_anchor(const void *p, int n, int stride, const void *src)
@@ -284,6 +285,42 @@ void psx_tween_anchor(const void *p, int n, int stride, const void *src)
     {
         anchor(p, n, stride, e.mx - e.x, e.my - e.y);
     }
+}
+
+/* A model's shadow is its polygons drawn into a picture of their own (gtedraw.s), around the model. */
+static PsxExact shadow_at;
+static int shadow_x, shadow_y;
+
+void psx_exact_shadow_at(int x, int y)
+{
+    psx_exact_mfc2(14, &shadow_at);
+    shadow_x = x;
+    shadow_y = y;
+}
+
+void psx_exact_shadow(PsxExact *e, uint32_t word)
+{
+    const PsxExact *c = &shadow_at;
+
+    if (!e->ok || !c->ok || !psx_gte_seen(e->z) || !psx_gte_seen(e->mz) || !psx_gte_seen(c->z) || !psx_gte_seen(c->mz))
+    {
+        e->ok = 0;
+        return;
+    }
+    e->word = word;
+    if (!psx_exact_draw)
+    {
+        e->mx = ((e->mx - e->x) - (c->mx - c->x)) / 2;
+        e->my = ((c->mz - c->z) - (e->mz - e->z)) / 8;
+        e->scale = ANCHORED;
+        return;
+    }
+    e->x = shadow_x + (e->x - c->x) / 2;
+    e->y = shadow_y - (e->z - c->z) / 8;
+    e->mx = shadow_x + (e->mx - c->mx) / 2;
+    e->my = shadow_y - (e->mz - c->mz) / 8;
+    e->z = e->mz = SHADOW_Z;
+    e->scale = 0;
 }
 
 void psx_tween_moved(const void *p, int n, int stride, int dx, int dy)
