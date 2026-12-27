@@ -32,10 +32,12 @@ void spu_voice_set_adsr(int voice, uint16_t adsr1, uint16_t adsr2);
 void spu_voice_set_reverb(int voice, int on);
 void spu_voice_key_on(int voice);
 void spu_voice_key_off(int voice);
-/* Nonzero while the voice is sounding (envelope not finished). */
-int spu_voice_active(int voice);
-/* Nonzero once the voice is keyed off or silent. */
-int spu_voice_releasing(int voice);
+/* The envelope, 0..0x7FFF: 0 once the voice is silent. */
+int spu_voice_level(int voice);
+/* What is done to voices between these two is a step of the sequencer: it is heard `frames` output
+ * frames after the step before, however unevenly the calls come. The rest is heard at once. */
+void spu_step_begin(double frames);
+void spu_step_end(void);
 
 void spu_set_master_volume(int16_t left, int16_t right);
 /* Reverb: libspu's mode (0 = off, 1 = room .. 9 = pipe), which also clears

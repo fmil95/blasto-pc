@@ -96,6 +96,27 @@ static int cd_mute;
 #define CD_RESERVE (44100 * 40 / 1000)
 static int cd_wait;
 
+/* What the sequencer does to the voices, waiting for its time (spu_step_begin) */
+enum
+{
+    OP_START, OP_PITCH, OP_VOLUME, OP_ADSR, OP_REVERB, OP_KEY_ON, OP_KEY_OFF
+};
+typedef struct
+{
+    uint32_t at; /* output frame */
+    int op, voice, a, b;
+} Command;
+#define COMMANDS 1024
+static Command commands[COMMANDS]; /* in order */
+static int ncommands;
+static uint32_t rendered;          /* output frames so far */
+/* The output is rendered a buffer at a time and the steps come with the vertical blanks: this far
+ * ahead there is room for both to be uneven. */
+#define STEP_LEAD 1024
+static double step_at = STEP_LEAD; /* the step's time, from step_base */
+static uint32_t step_base;
+static int in_step;
+
 static void gauss_init(void);
 
 static void lock_init(void)
@@ -128,6 +149,7 @@ void spu_init(void)
     LOCK();
     memset(ram, 0, sizeof(ram));
     memset(voices, 0, sizeof(voices));
+    ncommands = 0;
     nblocks = 0;
     UNLOCK();
 }
@@ -430,6 +452,52 @@ static void reverb_step(int32_t in_l, int32_t in_r)
     }
 }
 
+/* ---- what is done to a voice ---------------------------------------------------- */
+
+static void apply(const Command *c)
+{
+    Voice *p = &voices[c->voice];
+
+    switch (c->op)
+    {
+        case OP_START:
+            p->start = (uint32_t)c->a & ~15u;
+            break;
+        case OP_PITCH:
+            p->pitch = (uint16_t)c->a;
+            break;
+        case OP_VOLUME:
+            p->vol_l = (int16_t)c->a;
+            p->vol_r = (int16_t)c->b;
+            break;
+        case OP_ADSR:
+            p->adsr1 = (uint16_t)c->a;
+            p->adsr2 = (uint16_t)c->b;
+            break;
+        case OP_REVERB:
+            p->reverb = c->a;
+            break;
+        case OP_KEY_ON:
+            p->addr = p->start;
+            p->repeat = p->start;
+            p->counter = 0;
+            p->prev[0] = p->prev[1] = 0;
+            memset(p->hist, 0, sizeof(p->hist));
+            p->level = 0;
+            p->env_counter = 0;
+            p->phase = ENV_ATTACK;
+            decode_block(p);
+            break;
+        case OP_KEY_OFF:
+            if (p->phase != ENV_OFF && p->phase != ENV_RELEASE)
+            {
+                p->phase = ENV_RELEASE;
+                p->env_counter = 0;
+            }
+            break;
+    }
+}
+
 /* ---- rendering ----------------------------------------------------------------- */
 
 /* The SPU's gaussian interpolation table. Its 512 entries are hardware
@@ -487,6 +555,16 @@ void spu_render(int16_t *out, int frames)
     {
         int32_t l = 0, r = 0, rl = 0, rr = 0;
 
+        for (i = 0; i < ncommands && (int32_t)(commands[i].at - rendered) <= 0; i++)
+        {
+            apply(&commands[i]);
+        }
+        if (i > 0)
+        {
+            ncommands -= i;
+            memmove(commands, commands + i, ncommands * sizeof(commands[0]));
+        }
+        rendered++;
         for (i = 0; i < SPU_VOICES; i++)
         {
             Voice *v = &voices[i];
@@ -588,82 +666,133 @@ void spu_render(int16_t *out, int frames)
 
 /* ---- voice registers ---------------------------------------------------------- */
 
-#define VOICE(v) if ((v) < 0 || (v) >= SPU_VOICES) return; lock_init(); LOCK();
-
-void spu_voice_set_start(int v, uint32_t addr)
+/* Now, or in a step of the sequencer when its time comes; and never before what the voice still
+ * has waiting. */
+static void command(int op, int voice, int a, int b)
 {
-    VOICE(v)
-    voices[v].start = addr & ~15u;
-    UNLOCK();
-}
+    Command c = {0, op, voice, a, b};
+    int i;
 
-void spu_voice_set_pitch(int v, uint16_t pitch)
-{
-    VOICE(v)
-    voices[v].pitch = pitch;
-    UNLOCK();
-}
-
-void spu_voice_set_volume(int v, int16_t l, int16_t r)
-{
-    VOICE(v)
-    voices[v].vol_l = l;
-    voices[v].vol_r = r;
-    UNLOCK();
-}
-
-void spu_voice_set_adsr(int v, uint16_t a1, uint16_t a2)
-{
-    VOICE(v)
-    voices[v].adsr1 = a1;
-    voices[v].adsr2 = a2;
-    UNLOCK();
-}
-
-void spu_voice_set_reverb(int v, int on)
-{
-    VOICE(v)
-    voices[v].reverb = on;
-    UNLOCK();
-}
-
-void spu_voice_key_on(int v)
-{
-    Voice *p;
-
-    VOICE(v)
-    p = &voices[v];
-    p->addr = p->start;
-    p->repeat = p->start;
-    p->counter = 0;
-    p->prev[0] = p->prev[1] = 0;
-    memset(p->hist, 0, sizeof(p->hist));
-    p->level = 0;
-    p->env_counter = 0;
-    p->phase = ENV_ATTACK;
-    decode_block(p);
-    UNLOCK();
-}
-
-void spu_voice_key_off(int v)
-{
-    VOICE(v)
-    if (voices[v].phase != ENV_OFF)
+    if (voice < 0 || voice >= SPU_VOICES)
     {
-        voices[v].phase = ENV_RELEASE;
-        voices[v].env_counter = 0;
+        return;
+    }
+    lock_init();
+    LOCK();
+    for (i = ncommands; i > 0 && commands[i - 1].voice != voice; i--)
+    {
+    }
+    if (in_step || i > 0)
+    {
+        c.at = in_step ? step_base + (uint32_t)step_at : commands[i - 1].at;
+        if (i > 0 && (int32_t)(commands[i - 1].at - c.at) > 0)
+        {
+            c.at = commands[i - 1].at;
+        }
+        if (ncommands == COMMANDS) /* no sound card takes them */
+        {
+            apply(&commands[0]);
+            memmove(commands, commands + 1, --ncommands * sizeof(commands[0]));
+        }
+        for (i = ncommands; i > 0 && (int32_t)(commands[i - 1].at - c.at) > 0; i--)
+        {
+        }
+        memmove(commands + i + 1, commands + i, (ncommands++ - i) * sizeof(commands[0]));
+        commands[i] = c;
+    }
+    else
+    {
+        apply(&c);
     }
     UNLOCK();
 }
 
-int spu_voice_active(int v)
+void spu_step_begin(double frames)
 {
-    return v >= 0 && v < SPU_VOICES && voices[v].phase != ENV_OFF;
+    double off;
+
+    lock_init();
+    LOCK();
+    step_at += frames;
+    off = step_at - (double)(uint32_t)(rendered + STEP_LEAD - step_base);
+    if (off > STEP_LEAD || off < -STEP_LEAD)
+    {
+        step_base = rendered;
+        step_at = STEP_LEAD;
+    }
+    else
+    {
+        step_at -= off / 64; /* the sound card's clock is not the computer's */
+    }
+    if (step_at > 0x100000)
+    {
+        step_at -= 0x80000;
+        step_base += 0x80000;
+    }
+    in_step = 1;
+    UNLOCK();
 }
 
-int spu_voice_releasing(int v)
+void spu_step_end(void)
 {
-    return v >= 0 && v < SPU_VOICES && (voices[v].phase == ENV_RELEASE || voices[v].phase == ENV_OFF);
+    in_step = 0;
+}
+
+void spu_voice_set_start(int v, uint32_t addr)
+{
+    command(OP_START, v, (int)addr, 0);
+}
+
+void spu_voice_set_pitch(int v, uint16_t pitch)
+{
+    command(OP_PITCH, v, pitch, 0);
+}
+
+void spu_voice_set_volume(int v, int16_t l, int16_t r)
+{
+    command(OP_VOLUME, v, l, r);
+}
+
+void spu_voice_set_adsr(int v, uint16_t a1, uint16_t a2)
+{
+    command(OP_ADSR, v, a1, a2);
+}
+
+void spu_voice_set_reverb(int v, int on)
+{
+    command(OP_REVERB, v, on, 0);
+}
+
+void spu_voice_key_on(int v)
+{
+    command(OP_KEY_ON, v, 0, 0);
+}
+
+void spu_voice_key_off(int v)
+{
+    command(OP_KEY_OFF, v, 0, 0);
+}
+
+int spu_voice_level(int v)
+{
+    int i, level;
+
+    if (v < 0 || v >= SPU_VOICES)
+    {
+        return 0;
+    }
+    lock_init();
+    LOCK();
+    level = voices[v].phase == ENV_OFF ? 0 : voices[v].level > 0 ? voices[v].level : 1;
+    for (i = 0; i < ncommands; i++)
+    {
+        if (commands[i].voice == v && commands[i].op == OP_KEY_ON)
+        {
+            level = 0x7FFF;
+        }
+    }
+    UNLOCK();
+    return level;
 }
 
 void spu_set_master_volume(int16_t l, int16_t r)
