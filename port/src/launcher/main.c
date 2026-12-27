@@ -26,6 +26,7 @@
  *   weak_electric_panels=0 | 1: the electric panels of Alienville take 3.5 seconds to kill
  *   keep_weapon=0 | 1: the special weapon stays after dying, until the next level
  *   long_invincibility=0 | 1: nothing hurts for twice as long after dying
+ *   evil_blasto=0 | 1: play as Evil Blasto, as with the title menu's own cheat for it
  * and those of the controls (controls.c, ../psx/binds.c).
  * Every other line of the file is kept as it is.
  */
@@ -71,6 +72,7 @@ enum
     ID_KEEP_WEAPON,
     ID_INVINCIBILITY,
     ID_WEAK_PANELS,
+    ID_EVIL_BLASTO,
     ID_UPDATE,
     ID_PLAY
 };
@@ -144,6 +146,7 @@ static const struct
     {ID_KEEP_WEAPON, "keep_weapon", "Keep Special Weapon when respawning"},
     {ID_INVINCIBILITY, "long_invincibility", "Longer invincibility after dying"},
     {ID_WEAK_PANELS, "weak_electric_panels", "Reduce electric panel damage"},
+    {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto"},
 };
 #define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
 static HWND cheat_checks[CHEATS];
