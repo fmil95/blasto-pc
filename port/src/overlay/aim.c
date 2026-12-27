@@ -325,7 +325,7 @@ void pc_crosshair(void)
     u8 *o = PAD(u8 *, 0x54), *cam = PAD(u8 *, 0x58);
     s32 from[3], dir[3], at[3];
     s32 step = PAD(s32, 0x60);
-    s32 yaw, up, c, s, ahead, k;
+    s32 yaw, up, lean, c, s, ahead, high, k;
     s32 shown = last_step == step - 1;
     PsxExact e;
     DVECTOR sxy;
@@ -341,8 +341,8 @@ void pc_crosshair(void)
         return;
     }
 
-    /* only with the normal cameras, on foot or in the air, alive and in control, and as the reticle out of the water */
-    if (o == NULL || cam == NULL || (OBJ(cam, s16, 0x394) != 1 && OBJ(cam, s16, 0x394) != 7) || PAD(s32, 0x90) > 2 ||
+    /* only with the normal cameras, on foot, in the air or with the jetpack, alive and in control, and as the reticle out of the water */
+    if (o == NULL || cam == NULL || (OBJ(cam, s16, 0x394) != 1 && OBJ(cam, s16, 0x394) != 7) || PAD(s32, 0x90) > 3 ||
         PAD(s32, 0x78) != 0 || PAD(s32, 0x7C) != 0 || PAD(s32, 0x328) != 0 || PAD(s16, 0x164) != 0 || D_800CCD08 != 0 ||
         OBJ(o, s32, 0x60) != 0 || OBJ(o, s32, 0x27C) < OBJ(o, s32, 0x1F8))
     {
@@ -354,8 +354,16 @@ void pc_crosshair(void)
     s = rsin(up);
     /* where the gun's end is as it shoots: the arm turns around the shoulder */
     ahead = (557 * c - 138 * s) / 0x1000 - 8;
+    high = 277 + (557 * s + 138 * c) / 0x1000;
+    /* and with the jetpack the whole body leans */
+    lean = OBJ(o, s16, 0x23C);
+    k = (ahead * rcos(lean) - high * rsin(lean)) / 0x1000;
+    high = (ahead * rsin(lean) + high * rcos(lean)) / 0x1000;
+    ahead = k;
+    c = rcos(up + lean);
+    s = rsin(up + lean);
     from[0] = OBJ(o, s32, 0x1F4) + (ahead * rsin(yaw) + 166 * rcos(yaw)) / 0x1000;
-    from[1] = OBJ(o, s32, 0x1F8) - 277 - (557 * s + 138 * c) / 0x1000;
+    from[1] = OBJ(o, s32, 0x1F8) - high;
     from[2] = OBJ(o, s32, 0x1FC) + (ahead * rcos(yaw) - 166 * rsin(yaw)) / 0x1000;
     dir[0] = rsin(yaw) * c / 0x1000;
     dir[1] = -s;
