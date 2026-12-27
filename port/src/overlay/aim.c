@@ -72,14 +72,14 @@ static s32 ray(VECTOR *pos, VECTOR *dir, s32 kind)
     return r;
 }
 
-#define SWITCH(function, key)                   \
+#define SWITCH(function, key) /* on if not in blasto.ini */ \
     s32 function(void)                          \
     {                                           \
         static s32 setting = -1;                \
                                                 \
         if (setting < 0)                        \
         {                                       \
-            setting = psx_setting(key, 0) != 0; \
+            setting = psx_setting(key, 1) != 0; \
         }                                       \
         return setting;                         \
     }

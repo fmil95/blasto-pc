@@ -129,24 +129,25 @@ static int mode_count;
 
 static char ini_path[MAX_PATH];
 static char exe_dir[MAX_PATH];
-#define DEFAULT_DISPLAY 3 /* Windowed */
+#define DEFAULT_DISPLAY 1 /* Hor+ */
 #define TITLE "Blasto"
 
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
 static HWND dither_check, vsync_check, stable_check, mouse_aim_check;
 static HWND crosshair_slider, crosshair_text;
-/* the options that are off at first */
+/* the options on what hurts and so; `on` is for a blasto.ini without them */
 static const struct
 {
     int id;
     const char *key, *name;
+    int on;
 } cheats[] = {
-    {ID_NO_FALL, "no_fall_damage", "Remove fall damage"},
-    {ID_NO_ONE_SHOTS, "no_one_shots", "Disable one-shotting aliens"},
-    {ID_KEEP_WEAPON, "keep_weapon", "Keep Special Weapon when respawning"},
-    {ID_INVINCIBILITY, "long_invincibility", "Longer invincibility after dying"},
-    {ID_WEAK_PANELS, "weak_electric_panels", "Reduce electric panel damage"},
-    {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto"},
+    {ID_NO_FALL, "no_fall_damage", "Remove fall damage", 1},
+    {ID_NO_ONE_SHOTS, "no_one_shots", "Disable one-shotting aliens", 1},
+    {ID_KEEP_WEAPON, "keep_weapon", "Keep Special Weapon when respawning", 1},
+    {ID_INVINCIBILITY, "long_invincibility", "Longer invincibility after dying", 1},
+    {ID_WEAK_PANELS, "weak_electric_panels", "Reduce electric panel damage", 1},
+    {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto", 0},
 };
 #define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
 static HWND cheat_checks[CHEATS];
@@ -397,6 +398,15 @@ static void fill_box(HWND box, const char *const *names, const char *const *keys
     SendMessageA(box, CB_SETCURSEL, find_key(keys, n, value, find_key(keys, n, fallback, 0)), 0);
 }
 
+/* The same for a checkbox. */
+static void fill_check(HWND check, const char *key, int fallback)
+{
+    char value[64];
+
+    ini_get(key, value, sizeof(value));
+    SendMessageA(check, BM_SETCHECK, (value[0] != 0 ? atoi(value) != 0 : fallback) ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
 static void update_enabled(void)
 {
     EnableWindow(episode_box, skip_to_game()); /* the menus start at the beginning */
@@ -477,21 +487,20 @@ static void fill_controls(void)
         SendMessageA(scale_box, CB_ADDSTRING, 0, (LPARAM)scale_names[i]);
     }
     ini_get("scale", value, sizeof(value));
-    SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 4), 0); /* default: 4x */
+    SendMessageA(scale_box, CB_SETCURSEL, find_key(scale_keys, 9, value, 0), 0); /* default: auto */
 
     fill_box(fps_box, fps_names, fps_keys, 2, "fps_limit", "60");
     fill_box(scaling_box, scaling_names, scaling_keys, 2, "scaling", "nearest");
     fill_box(filter_box, filter_names, filter_keys, 2, "filter", "off");
-    fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias", "0");
+    fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias", "8");
 
-    ini_get("stable_geometry", value, sizeof(value));
-    SendMessageA(stable_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
-    ini_get("mouse_aim", value, sizeof(value));
-    SendMessageA(mouse_aim_check, BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0); /* default: off */
+    fill_check(stable_check, "stable_geometry", 1);
+    fill_check(mouse_aim_check, "mouse_aim", 1);
+    fill_check(dither_check, "dither", 0);
+    fill_check(vsync_check, "vsync", 1);
     for (i = 0; i < CHEATS; i++)
     {
-        ini_get(cheats[i].key, value, sizeof(value));
-        SendMessageA(cheat_checks[i], BM_SETCHECK, atoi(value) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+        fill_check(cheat_checks[i], cheats[i].key, cheats[i].on);
     }
     ini_get("crosshair_size", value, sizeof(value));
     SendMessageA(crosshair_slider, TBM_SETRANGE, FALSE, MAKELPARAM(0, 200 / CROSSHAIR_STEP));
@@ -500,12 +509,6 @@ static void fill_controls(void)
     SendMessageA(crosshair_slider, TBM_SETPOS, TRUE,
                  value[0] != 0 ? (atoi(value) + CROSSHAIR_STEP / 2) / CROSSHAIR_STEP : 100 / CROSSHAIR_STEP);
     show_crosshair_size();
-
-    /* these two on unless blasto.ini says 0 */
-    ini_get("dither", value, sizeof(value));
-    SendMessageA(dither_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
-    ini_get("vsync", value, sizeof(value));
-    SendMessageA(vsync_check, BM_SETCHECK, value[0] == '0' ? BST_UNCHECKED : BST_CHECKED, 0);
 
     fill_box(skip_box, skip_names, skip_keys, 3, "skip_intros", "0");
     for (i = 0; i < EPISODES; i++)

@@ -123,21 +123,21 @@ enum
     DISPLAY_FULLSCREEN,
     DISPLAY_BORDERLESS
 };
-static int display_mode = DISPLAY_WINDOWED;
+static int display_mode = DISPLAY_BORDERLESS;
 static int res_w = 960, res_h = 720, res_hz = 0;
 static int res_given; /* resolution= was in the settings */
-static int horplus;  /* display=horplus, or horplus=1 with any display= */
+static int horplus = -1; /* display=horplus (the default), or horplus=1 with any display=; -1: not known yet */
 static int render_hw = 1;    /* renderer=hardware (the default) or software */
-static int render_scale = 4; /* scale=: VRAM resolution for it, 0 = from the screen */
+static int render_scale = 0; /* scale=: VRAM resolution for it, 0 = from the screen */
 int psx_wide_w;
 int psx_vram_h = 512;
 int psx_vram_ymask = 511;
 volatile long psx_ticks;
-int psx_opt_dither = 1;
+int psx_opt_dither = 0;
 int psx_opt_vsync = 1;
 int psx_opt_bilinear = 0;
 int psx_opt_filter = 0;
-int psx_opt_antialias = 0;
+int psx_opt_antialias = 8;
 static double mouse_speed = 1.0; /* mouse_sensitivity= */
 static int mouse_invert;         /* mouse_invert=1: pushing the mouse forward looks down */
 
@@ -197,6 +197,10 @@ static void load_config(int argc, char **argv)
                 else
                 {
                     display_mode = DISPLAY_WINDOWED;
+                }
+                if (horplus < 0)
+                {
+                    horplus = 0;
                 }
             }
             if (strncmp(line, "horplus=", 8) == 0 && atoi(line + 8) != 0)
@@ -274,6 +278,10 @@ static void load_config(int argc, char **argv)
             }
         }
         fclose(f);
+    }
+    if (horplus < 0)
+    {
+        horplus = 1; /* no display= */
     }
     p = getenv("BLASTO_BOOT");
     if (p != NULL && *p != 0)

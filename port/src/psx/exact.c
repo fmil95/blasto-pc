@@ -16,7 +16,7 @@
 
 #include "psx_internal.h"
 
-int psx_exact_on, psx_exact_draw, psx_fps60 = 1;
+int psx_exact_on, psx_exact_draw = 1, psx_fps60 = 1;
 float psx_fade_from, psx_fade_to = 1;
 
 typedef struct
