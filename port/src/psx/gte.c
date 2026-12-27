@@ -783,6 +783,9 @@ void psx_gte_ldrgb3(const void *c0, const void *c1, const void *c2)
     memcpy(g.rgb[0], c0, 4);
     memcpy(g.rgb[1], c1, 4);
     memcpy(g.rgb[2], c2, 4);
+    /* The library's macro loads the third colour into RGBC too: its code byte
+     * is what DPCT gives the three colours it makes. */
+    memcpy(g.rgbc, c2, 4);
 }
 
 void psx_gte_lddp(long p)
