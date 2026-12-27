@@ -23,7 +23,7 @@
  *   crosshair_size=0..200: the crosshair's size in percent; 0 for none
  *   no_fall_damage=0 | 1: falling from high up does not hurt (falling into the void still kills)
  *   no_one_shots=0 | 1: the aliens' charged shots take half of the health, not all of it
- *   weak_electric_panels=0 | 1: the electric panels of Alienville take a fifth of the health a second
+ *   weak_electric_panels=0 | 1: the electric panels of Alienville take 3.5 seconds to kill
  *   keep_weapon=0 | 1: the special weapon stays after dying, until the next level
  *   long_invincibility=0 | 1: nothing hurts for twice as long after dying
  * and those of the controls (controls.c, ../psx/binds.c).

@@ -100,8 +100,8 @@ s32 pc_charged_damage(s32 damage)
 }
 
 /* The electric panels of Alienville take all of the health in a step, of which the game makes 30
- * a second, where they are steep, and 300 where one can stand on them. With the option it is a
- * fifth of the full health in a second, so all of it in 5. The game knows them by the same mark
+ * a second, where they are steep, and 300 where one can stand on them. With the option all
+ * of the full health takes 3.5 seconds, which are 105 steps. The game knows them by the same mark
  * as lava, which goes on as it is: Alienville's is flat and at one height, where no panel is. */
 #define ALIENVILLE 12
 #define LAVA_Y     330
@@ -129,7 +129,7 @@ s32 pc_panel_damage(u8 *o, s32 damage)
     {
         return damage;
     }
-    return (full + 149) / 150;
+    return (full + 104) / 105;
 }
 
 /* Nothing hurts the player while the field at 0x4E0 is 2: the script "casper" sets that for some
