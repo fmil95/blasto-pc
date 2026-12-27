@@ -17,6 +17,8 @@ void pc_respawned(void);
 void pc_invincibility(void);
 /* "Disable one-shotting aliens" (no_one_shots=1): what a charged shot takes, of what it would */
 s32 pc_charged_damage(s32 damage);
+/* "Reduce electric panel damage" (weak_electric_panels=1): what touching a deadly surface takes in a step, of what it would */
+s32 pc_panel_damage(u8 *o, s32 damage);
 /* actor.c: how far up the mouse aims, 0x1000 a turn; 0 when it does not */
 s32 pc_mouse_elevation(void);
 

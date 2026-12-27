@@ -22,6 +22,8 @@ extern s32 D_801F43A0[8];
 extern u8 *D_800CCF98;
 extern s32 D_800CDC24, D_800CDC28, D_800CDD38, D_800CDD64, D_800CDD7C, D_800CDD84, D_800CDE04, D_800CDEF4, D_800CDEF8;
 extern s32 D_800CCD34;
+extern u8 *D_800CDC6C; /* the levels loaded */
+extern s16 *func_800589CC(void *o, s32 which); /* a polygon the object touches; 4 is the one under it */
 extern s16 D_800CD430, D_800CD432, D_800CD436, D_800CD51A;
 extern u8 D_800CD554[], D_800CD61C[];
 extern s32 func_80062D60(s32 o, u8 *script, u8 *kind, s32 a);
@@ -86,6 +88,7 @@ SWITCH(pc_no_fall_damage, "no_fall_damage")
 static SWITCH(keep_weapon, "keep_weapon")
 static SWITCH(long_invincibility, "long_invincibility")
 static SWITCH(no_one_shots, "no_one_shots")
+static SWITCH(weak_panels, "weak_electric_panels")
 
 /* An alien's shot is worth a few hundred of the player's 6000 (8000 with the big health), and
  * a charged one, which the aliens' script makes of it, all 6000. */
@@ -94,6 +97,39 @@ s32 pc_charged_damage(s32 damage)
     s32 half = D_800CD430 != 0 ? 4000 : 3000;
 
     return no_one_shots() && damage > half ? half : damage;
+}
+
+/* The electric panels of Alienville take all of the health in a step, of which the game makes 30
+ * a second, where they are steep, and 300 where one can stand on them. With the option it is a
+ * fifth of the full health in a second, so all of it in 5. The game knows them by the same mark
+ * as lava, which goes on as it is: Alienville's is flat and at one height, where no panel is. */
+#define ALIENVILLE 12
+#define LAVA_Y     330
+
+s32 pc_panel_damage(u8 *o, s32 damage)
+{
+    s32 full = D_800CD430 != 0 ? 8000 : 6000;
+    u8 *level = D_800CDC6C;
+    s16 *floor;
+
+    if (!weak_panels())
+    {
+        return damage;
+    }
+    while (level != NULL && (OBJ(level, s32, 0x84) != 1 || OBJ(level, s32, 0x78) != ALIENVILLE))
+    {
+        level = OBJ(level, u8 *, 0x14);
+    }
+    if (level == NULL)
+    {
+        return damage;
+    }
+    floor = func_800589CC(o, 4);
+    if (floor != NULL && (floor[7] & 0xF) == 7 && floor[5] == LAVA_Y && floor[9] == LAVA_Y && floor[13] == LAVA_Y)
+    {
+        return damage;
+    }
+    return (full + 149) / 150;
 }
 
 /* Nothing hurts the player while the field at 0x4E0 is 2: the script "casper" sets that for some
