@@ -21,5 +21,7 @@ s32 pc_charged_damage(s32 damage);
 s32 pc_panel_damage(u8 *o, s32 damage);
 /* actor.c: how far up the mouse aims, 0x1000 a turn; 0 when it does not */
 s32 pc_mouse_elevation(void);
+/* actor.c: whether that is a swimming animation with the head out of the water */
+s32 pc_afloat(s32 anim);
 
 #endif

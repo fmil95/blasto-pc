@@ -32,6 +32,11 @@ extern void func_8008B584(void);
 extern s32 func_80094EA8(void);
 extern u32 *D_800CDCC4;
 extern MATRIX D_801F4788;
+extern u8 D_800C42AC[]; /* the weapons, 0x28 bytes each */
+extern s32 D_800CCCD8;  /* on the ground */
+extern u8 *D_800CDE90, *D_800CDCE8;
+extern s32 D_800CDD90;
+extern s32 func_8004FD0C(u8 *o, MATRIX *mat, s32 joint);
 
 /* func_80059A3C, and nothing it leaves behind for the game's own next step: is something
  * between pos and pos + dir? dir then ends there. */
@@ -284,6 +289,44 @@ static s32 shot_length(const s32 *from, const s32 *dir)
     return length;
 }
 
+/* Where a shot would leave the gun now, and which way, 0x1000 long: as func_8008C050 has it, with the
+ * arm as it is in the frame of the shot and the body as it happens to be. */
+static void gun_now(u8 *o, s32 *from, s32 *dir)
+{
+    static const s16 posed[] = {0x288, 0x2AC, 0x2B0}; /* the joint the arm starts at, and its frames */
+    s32 saved[3], pad[16];
+    u8 *skeleton = D_800CDE90, *object = D_800CDCE8;
+    s32 joint = D_800CDD90;
+    s32 muzzle = D_800C42AC[0x28 + 7];
+    MATRIX m;
+    s32 i;
+
+    for (i = 0; i < 3; i++)
+    {
+        saved[i] = OBJ(o, s32, posed[i]);
+    }
+    for (i = 0; i < 16; i++)
+    {
+        pad[i] = ((s32 *)SCRATCHPAD_ADDR(0))[i];
+    }
+    OBJ(o, s32, 0x288) = D_800CCCD8 != 0 && OBJ(o, s32, 0x60) == 0 ? 0xE : 0x1C;
+    OBJ(o, s32, 0x2AC) = OBJ(o, s32, 0x2B0) = 0x4800;
+    func_8004FD0C(o, &m, OBJ(o, s32, 0x358));
+    for (i = 0; i < 3; i++)
+    {
+        OBJ(o, s32, posed[i]) = saved[i];
+        dir[i] = m.m[i][1];
+        from[i] = m.t[i] + dir[i] * muzzle / 0x1000;
+    }
+    for (i = 0; i < 16; i++)
+    {
+        ((s32 *)SCRATCHPAD_ADDR(0))[i] = pad[i];
+    }
+    D_800CDE90 = skeleton;
+    D_800CDCE8 = object;
+    D_800CDD90 = joint;
+}
+
 #define THIN 0.62f /* a pixel is that much wider than it is high: strokes are as thick both ways, if they can be */
 
 /* A stroke as func_8009643C's, around x, y; ox, oy is where that was in the last step. */
@@ -325,7 +368,7 @@ void pc_crosshair(void)
     u8 *o = PAD(u8 *, 0x54), *cam = PAD(u8 *, 0x58);
     s32 from[3], dir[3], at[3];
     s32 step = PAD(s32, 0x60);
-    s32 yaw, up, lean, c, s, ahead, high, k;
+    s32 yaw, up, lean, c, s, ahead, high, swims, k;
     s32 shown = last_step == step - 1;
     PsxExact e;
     DVECTOR sxy;
@@ -341,33 +384,47 @@ void pc_crosshair(void)
         return;
     }
 
-    /* only with the normal cameras, on foot, in the air or with the jetpack, alive and in control, and as the reticle out of the water */
-    if (o == NULL || cam == NULL || (OBJ(cam, s16, 0x394) != 1 && OBJ(cam, s16, 0x394) != 7) || PAD(s32, 0x90) > 3 ||
-        PAD(s32, 0x78) != 0 || PAD(s32, 0x7C) != 0 || PAD(s32, 0x328) != 0 || PAD(s16, 0x164) != 0 || D_800CCD08 != 0 ||
-        OBJ(o, s32, 0x60) != 0 || OBJ(o, s32, 0x27C) < OBJ(o, s32, 0x1F8))
+    /* only with the normal cameras (5 is the one for swimming), alive and in control, and as the reticle out of the
+     * water: wading or afloat, but not under it */
+    if (o == NULL || cam == NULL || PAD(s32, 0x90) > 4 || PAD(s32, 0x78) != 0 || PAD(s32, 0x7C) != 0 ||
+        PAD(s32, 0x328) != 0 || PAD(s16, 0x164) != 0 || D_800CCD08 != 0)
     {
         return;
     }
-    yaw = D_800CCD34 & 0xFFF;
-    up = pc_mouse_elevation();
-    c = rcos(up);
-    s = rsin(up);
-    /* where the gun's end is as it shoots: the arm turns around the shoulder */
-    ahead = (557 * c - 138 * s) / 0x1000 - 8;
-    high = 277 + (557 * s + 138 * c) / 0x1000;
-    /* and with the jetpack the whole body leans */
-    lean = OBJ(o, s16, 0x23C);
-    k = (ahead * rcos(lean) - high * rsin(lean)) / 0x1000;
-    high = (ahead * rsin(lean) + high * rcos(lean)) / 0x1000;
-    ahead = k;
-    c = rcos(up + lean);
-    s = rsin(up + lean);
-    from[0] = OBJ(o, s32, 0x1F4) + (ahead * rsin(yaw) + 166 * rcos(yaw)) / 0x1000;
-    from[1] = OBJ(o, s32, 0x1F8) - high;
-    from[2] = OBJ(o, s32, 0x1FC) + (ahead * rcos(yaw) - 166 * rsin(yaw)) / 0x1000;
-    dir[0] = rsin(yaw) * c / 0x1000;
-    dir[1] = -s;
-    dir[2] = rcos(yaw) * c / 0x1000;
+    swims = PAD(s32, 0x90) == 4;
+    if ((OBJ(cam, s16, 0x394) != (swims ? 5 : 1) && OBJ(cam, s16, 0x394) != 7) ||
+        (swims ? !pc_afloat(OBJ(o, s32, 0x298)) : PAD(s32, 0x90) != 2 && OBJ(o, s32, 0x27C) < OBJ(o, s32, 0x1F8)))
+    {
+        return;
+    }
+    if (swims || OBJ(o, s32, 0x60) != 0)
+    {
+        /* afloat and on the turkey the body moves with the animation as the gun shoots */
+        gun_now(o, from, dir);
+    }
+    else
+    {
+        yaw = D_800CCD34 & 0xFFF;
+        up = pc_mouse_elevation();
+        c = rcos(up);
+        s = rsin(up);
+        /* where the gun's end is as it shoots: the arm turns around the shoulder */
+        ahead = (557 * c - 138 * s) / 0x1000 - 8;
+        high = 277 + (557 * s + 138 * c) / 0x1000;
+        /* and with the jetpack the whole body leans */
+        lean = OBJ(o, s16, 0x23C);
+        k = (ahead * rcos(lean) - high * rsin(lean)) / 0x1000;
+        high = (ahead * rsin(lean) + high * rcos(lean)) / 0x1000;
+        ahead = k;
+        c = rcos(up + lean);
+        s = rsin(up + lean);
+        from[0] = OBJ(o, s32, 0x1F4) + (ahead * rsin(yaw) + 166 * rcos(yaw)) / 0x1000;
+        from[1] = OBJ(o, s32, 0x1F8) - high;
+        from[2] = OBJ(o, s32, 0x1FC) + (ahead * rcos(yaw) - 166 * rsin(yaw)) / 0x1000;
+        dir[0] = rsin(yaw) * c / 0x1000;
+        dir[1] = -s;
+        dir[2] = rcos(yaw) * c / 0x1000;
+    }
 
     k = shot_length(from, dir);
     near_now = 1.0f / (k > 300 ? k : 300);
