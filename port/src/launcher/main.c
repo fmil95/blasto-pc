@@ -19,6 +19,7 @@
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
  *   skip_intros=0 | 1 | 2: start with the intros, at the main menu, or in a game
  *   episode=N: that game's episode, by the game's number; -1 for the beginning
+ *   alternate_controls=0 | 1: left and right move the player sideways, and L2 and R2 turn instead
  *   mouse_aim=0 | 1: the mouse aims and turns the player all the time, not only in the aiming mode
  *   crosshair_size=0..200: the crosshair's size in percent; 0 for none
  *   no_fall_damage=0 | 1: falling from high up does not hurt (falling into the void still kills)
@@ -66,6 +67,7 @@ enum
     ID_JOYSTICK,
     ID_SKIP,
     ID_EPISODE,
+    ID_ALTERNATE,
     ID_MOUSE_AIM,
     ID_CROSSHAIR,
     ID_NO_FALL,
@@ -135,7 +137,7 @@ static char exe_dir[MAX_PATH];
 #define TITLE "Blasto"
 
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
-static HWND dither_check, vsync_check, stable_check, mouse_aim_check;
+static HWND dither_check, vsync_check, stable_check, alternate_check, mouse_aim_check;
 static HWND crosshair_slider, crosshair_text;
 /* the options on what hurts and so; `on` is for a blasto.ini without them */
 static const struct
@@ -320,6 +322,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
                 strncmp(line, "antialias=", 10) == 0 || strncmp(line, "stable_geometry=", 16) == 0 ||
                 strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
                 strncmp(line, "fps_limit=", 10) == 0 || strncmp(line, "mouse_aim=", 10) == 0 ||
+                strncmp(line, "alternate_controls=", 19) == 0 ||
                 strncmp(line, "crosshair_size=", 15) == 0 || is_cheat(line))
             {
                 continue;
@@ -353,6 +356,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     fprintf(f, "scaling=%s\nfilter=%s\nantialias=%s\nstable_geometry=%d\n", picked(scaling_box, scaling_keys), picked(filter_box, filter_keys),
             picked(antialias_box, antialias_keys), checked(stable_check));
     fprintf(f, "fps_limit=%s\n", picked(fps_box, fps_keys));
+    fprintf(f, "alternate_controls=%d\n", checked(alternate_check));
     fprintf(f, "mouse_aim=%d\n", checked(mouse_aim_check));
     fprintf(f, "crosshair_size=%d\n", crosshair_size());
     for (i = 0; i < CHEATS; i++)
@@ -498,6 +502,7 @@ static void fill_controls(void)
     fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias", "8");
 
     fill_check(stable_check, "stable_geometry", 1);
+    fill_check(alternate_check, "alternate_controls", 0);
     fill_check(mouse_aim_check, "mouse_aim", 1);
     fill_check(dither_check, "dither", 0);
     fill_check(vsync_check, "vsync", 1);
@@ -750,7 +755,7 @@ static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int
 }
 
 #define WIDTH   500
-#define HEIGHT  694
+#define HEIGHT  720
 #define GROUP_W (WIDTH - 24)
 
 static void create_controls(HWND hwnd)
@@ -789,7 +794,7 @@ static void create_controls(HWND hwnd)
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 200, y + 2, 90, 20, ID_VSYNC);
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 376, y + 2, 100, 20, ID_DITHER);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 272, 0);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 298, 0);
     add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
     add(hwnd, "BUTTON", "Keyboard and Mouse", BS_PUSHBUTTON | WS_TABSTOP, cx, 385, 174, 25, ID_KEYS);
     add(hwnd, "BUTTON", "Joystick", BS_PUSHBUTTON | WS_TABSTOP, cx + 182, 385, 174, 25, ID_JOYSTICK);
@@ -797,19 +802,20 @@ static void create_controls(HWND hwnd)
     skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 420, cw, 200, ID_SKIP);
     add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 458, 90, 20, 0);
     episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 454, cw, 340, ID_EPISODE);
-    mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 192, 20, ID_MOUSE_AIM);
-    add(hwnd, "STATIC", "Crosshair size", SS_LEFT, 226, 494, 80, 20, 0);
-    crosshair_slider = add(hwnd, TRACKBAR_CLASSA, "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 306, 488, 134, 28, ID_CROSSHAIR);
-    crosshair_text = add(hwnd, "STATIC", "", SS_RIGHT, 440, 494, 38, 20, 0);
+    alternate_check = add(hwnd, "BUTTON", "Use alternate control scheme", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 232, 20, ID_ALTERNATE);
+    mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 518, 192, 20, ID_MOUSE_AIM);
+    add(hwnd, "STATIC", "Crosshair size", SS_LEFT, 226, 520, 80, 20, 0);
+    crosshair_slider = add(hwnd, TRACKBAR_CLASSA, "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 306, 514, 134, 28, ID_CROSSHAIR);
+    crosshair_text = add(hwnd, "STATIC", "", SS_RIGHT, 440, 520, 38, 20, 0);
     for (i = 0; i < CHEATS; i++) /* two a row */
     {
-        cheat_checks[i] = add(hwnd, "BUTTON", cheats[i].name, BS_AUTOCHECKBOX | WS_TABSTOP, i % 2 ? 262 : lx, 520 + i / 2 * 26,
+        cheat_checks[i] = add(hwnd, "BUTTON", cheats[i].name, BS_AUTOCHECKBOX | WS_TABSTOP, i % 2 ? 262 : lx, 546 + i / 2 * 26,
                               i % 2 ? 214 : 232, 20, cheats[i].id);
     }
 
-    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 656, 200, 18, 0);
-    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 650, 90, 28, ID_UPDATE);
-    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 650, 90, 28, ID_PLAY);
+    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 682, 200, 18, 0);
+    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 676, 90, 28, ID_UPDATE);
+    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 676, 90, 28, ID_PLAY);
     fill_controls();
 }
 
