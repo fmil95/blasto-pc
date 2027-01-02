@@ -4,4 +4,7 @@
 #define PSX_INCLUDE_ASM_H
 #define INCLUDE_ASM(folder, name)
 #define INCLUDE_RODATA(folder, name)
+
+/* GCC's name for it; MSVC only has __inline. */
+#define __inline__ static __inline
 #endif
