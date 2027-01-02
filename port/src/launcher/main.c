@@ -160,9 +160,9 @@ static const struct
     {ID_INVINCIBILITY, "long_invincibility", "Longer invincibility after dying", 1},
     {ID_WEAK_PANELS, "weak_electric_panels", "Reduce electric panel damage", 1},
     {ID_FULL_LOAD, "full_load_screen", "Full load screen", 0},
-    {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto", 0},
-    {ID_WEAK_ENEMIES, "less_spongy_enemies", "Lower enemy sponginess", 1},
     {ID_WEAK_FLAMES, "weak_flamethrowers", "Disable one-shotting flamethrowers", 1},
+    {ID_WEAK_ENEMIES, "less_spongy_enemies", "Lower enemy sponginess", 1},
+    {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto", 0},
 };
 #define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
 static HWND cheat_checks[CHEATS];
@@ -530,7 +530,7 @@ static void fill_controls(void)
     fill_box(antialias_box, antialias_names, antialias_keys, 4, "antialias", "8");
 
     fill_check(stable_check, "stable_geometry", 1);
-    fill_check(alternate_check, "alternate_controls", 0);
+    fill_check(alternate_check, "alternate_controls", 1);
     fill_check(mouse_aim_check, "mouse_aim", 1);
     fill_check(dither_check, "dither", 0);
     fill_check(vsync_check, "vsync", 1);
