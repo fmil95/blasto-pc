@@ -14,6 +14,7 @@
  *   filter=off | bilinear: texture filtering (hardware renderer)
  *   stable_geometry=0 | 1: exact vertices, perspective textures and hidden surfaces (hardware
  *     renderer)
+ *   draw_distance=0..100: how far the level is seen with stable geometry; 0 as on the PS1, 100 all of it
  *   fps_limit=30 | 60: with 60, a picture between each two of the game's
  *   antialias=0 | 2 | 4 | 8: samples a pixel (hardware renderer)
  *   scale=0 (auto) | 1..8: the hardware renderer's internal resolution
@@ -70,6 +71,7 @@ enum
     ID_ALTERNATE,
     ID_MOUSE_AIM,
     ID_CROSSHAIR,
+    ID_DISTANCE,
     ID_NO_FALL,
     ID_NO_ONE_SHOTS,
     ID_KEEP_WEAPON,
@@ -139,6 +141,7 @@ static char exe_dir[MAX_PATH];
 static HWND display_box, resolution_box, fps_box, renderer_box, scale_box;
 static HWND dither_check, vsync_check, stable_check, alternate_check, mouse_aim_check;
 static HWND crosshair_slider, crosshair_text;
+static HWND distance_slider, distance_text;
 /* the options on what hurts and so; `on` is for a blasto.ini without them */
 static const struct
 {
@@ -157,6 +160,7 @@ static const struct
 #define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
 static HWND cheat_checks[CHEATS];
 #define CROSSHAIR_STEP 10 /* percent */
+#define DISTANCE_STEP 10 /* percent */
 static HWND skip_box, episode_box;
 static HWND version_text, update_button, play_button;
 static int starting; /* the game was started and its window is not there yet */
@@ -283,6 +287,19 @@ static void show_crosshair_size(void)
     SetWindowTextA(crosshair_text, text);
 }
 
+static int draw_distance(void)
+{
+    return (int)SendMessageA(distance_slider, TBM_GETPOS, 0, 0) * DISTANCE_STEP;
+}
+
+static void show_draw_distance(void)
+{
+    char text[16];
+
+    snprintf(text, sizeof(text), draw_distance() ? "%d%%" : "PS1", draw_distance());
+    SetWindowTextA(distance_text, text);
+}
+
 /* Is it the line of one of the cheats[]? */
 static int is_cheat(const char *line)
 {
@@ -323,7 +340,8 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
                 strncmp(line, "skip_intros=", 12) == 0 || strncmp(line, "episode=", 8) == 0 ||
                 strncmp(line, "fps_limit=", 10) == 0 || strncmp(line, "mouse_aim=", 10) == 0 ||
                 strncmp(line, "alternate_controls=", 19) == 0 ||
-                strncmp(line, "crosshair_size=", 15) == 0 || is_cheat(line))
+                strncmp(line, "crosshair_size=", 15) == 0 || strncmp(line, "draw_distance=", 14) == 0 ||
+                is_cheat(line))
             {
                 continue;
             }
@@ -359,6 +377,7 @@ static int ini_save(const char *disc, const char *display, const char *resolutio
     fprintf(f, "alternate_controls=%d\n", checked(alternate_check));
     fprintf(f, "mouse_aim=%d\n", checked(mouse_aim_check));
     fprintf(f, "crosshair_size=%d\n", crosshair_size());
+    fprintf(f, "draw_distance=%d\n", draw_distance());
     for (i = 0; i < CHEATS; i++)
     {
         fprintf(f, "%s=%d\n", cheats[i].key, checked(cheat_checks[i]));
@@ -421,6 +440,8 @@ static void update_enabled(void)
     EnableWindow(scale_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     EnableWindow(filter_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     EnableWindow(stable_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
+    /* the far level is stable 3D's */
+    EnableWindow(distance_slider, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1 && checked(stable_check));
     EnableWindow(antialias_box, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
     /* the software renderer paints through GDI, which cannot wait for the refresh */
     EnableWindow(vsync_check, SendMessageA(renderer_box, CB_GETCURSEL, 0, 0) == 1);
@@ -517,6 +538,12 @@ static void fill_controls(void)
     SendMessageA(crosshair_slider, TBM_SETPOS, TRUE,
                  value[0] != 0 ? (atoi(value) + CROSSHAIR_STEP / 2) / CROSSHAIR_STEP : 100 / CROSSHAIR_STEP);
     show_crosshair_size();
+    ini_get("draw_distance", value, sizeof(value));
+    SendMessageA(distance_slider, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100 / DISTANCE_STEP));
+    SendMessageA(distance_slider, TBM_SETPAGESIZE, 0, 2);
+    SendMessageA(distance_slider, TBM_SETTICFREQ, 50 / DISTANCE_STEP, 0);
+    SendMessageA(distance_slider, TBM_SETPOS, TRUE, (atoi(value) + DISTANCE_STEP / 2) / DISTANCE_STEP);
+    show_draw_distance();
 
     fill_box(skip_box, skip_names, skip_keys, 3, "skip_intros", "0");
     for (i = 0; i < EPISODES; i++)
@@ -802,7 +829,10 @@ static void create_controls(HWND hwnd)
     skip_box = add(hwnd, "COMBOBOX", "", combo, cx, 420, cw, 200, ID_SKIP);
     add(hwnd, "STATIC", "Episode", SS_LEFT, lx, 458, 90, 20, 0);
     episode_box = add(hwnd, "COMBOBOX", "", combo, cx, 454, cw, 340, ID_EPISODE);
-    alternate_check = add(hwnd, "BUTTON", "Use alternate control scheme", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 232, 20, ID_ALTERNATE);
+    alternate_check = add(hwnd, "BUTTON", "Use alternate control scheme", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 492, 196, 20, ID_ALTERNATE);
+    add(hwnd, "STATIC", "Draw distance", SS_LEFT, 226, 494, 80, 20, 0);
+    distance_slider = add(hwnd, TRACKBAR_CLASSA, "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 306, 488, 134, 28, ID_DISTANCE);
+    distance_text = add(hwnd, "STATIC", "", SS_RIGHT, 440, 494, 38, 20, 0);
     mouse_aim_check = add(hwnd, "BUTTON", "Use Mouse for regular aiming", BS_AUTOCHECKBOX | WS_TABSTOP, lx, 518, 192, 20, ID_MOUSE_AIM);
     add(hwnd, "STATIC", "Crosshair size", SS_LEFT, 226, 520, 80, 20, 0);
     crosshair_slider = add(hwnd, TRACKBAR_CLASSA, "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 306, 514, 134, 28, ID_CROSSHAIR);
@@ -851,6 +881,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         update_enabled();
                     }
                     break;
+                case ID_STABLE:
+                    update_enabled();
+                    break;
                 case ID_KEYS:
                 case ID_JOYSTICK:
                     controls_window(hwnd, LOWORD(wp) == ID_KEYS ? DEV_KEYS : DEV_JOY, ini_path, ui_font, dpi);
@@ -870,6 +903,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case WM_HSCROLL:
             show_crosshair_size();
+            show_draw_distance();
             return 0;
         case WM_UPDATE:
             on_update(hwnd, (int)wp, (int)lp);

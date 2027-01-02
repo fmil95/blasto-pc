@@ -74,6 +74,8 @@ static u32 *far_now;
 /* how far up and down from the camera a cell's polygons are drawn (gtedraw.s) */
 u32 pc_far_y = 0x251C;
 
+s32 pc_far = -1; /* blasto.h */
+
 /* The game's table was just cleared. */
 void pc_far_begin(void)
 {
@@ -273,6 +275,14 @@ __declspec(dllexport) void overlay_entry(void)
     pc_side = (psx_wide_width() - 0x200) / 2;
     pc_cull = pc_side + (psx_tween_enabled() ? 0x40 : 0);
     pc_cull_y = psx_tween_enabled() ? 0x20 : 0;
-    pc_far_y = psx_exact_enabled() ? 0x7000 : 0x251C;
+    if (psx_exact_enabled())
+    {
+        /* 0 is the PS1's distance; the others get longer more and more, up to all of a level */
+        s32 percent = psx_setting("draw_distance", 0);
+
+        percent = percent > 100 ? 100 : percent;
+        pc_far = percent > 0 ? percent * percent * 6 : -1;
+    }
+    pc_far_y = pc_far >= 0 ? 0x7000 : 0x251C;
     func_80038E14(0, NULL);
 }
