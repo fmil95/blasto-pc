@@ -139,10 +139,13 @@ s32 pc_panel_damage(u8 *o, s32 damage)
 
 /* Nothing hurts the player while the field at 0x4E0 is 2: the script "casper" sets that for some
  * steps as the player comes back, and makes them blink. Here both go on for as many more. */
+extern s32 D_800CCD0C; /* the level stands still: it loads, or the player comes back */
 #define SAFE   PAD(s16, 0x4E0)
 #define HIDDEN OBJ(PAD(u8 *, 0x54), s16, 0x484)
 static s32 safe_state; /* 1: back, 2: the script's steps, 3: ours */
-static s32 safe_from, safe_until;
+static s32 safe_last;  /* the game's step count at our last step */
+static s32 safe_steps; /* steps in this state, without those of the pause menu: the script stands still there as well */
+static s32 safe_length;
 
 void pc_respawned(void)
 {
@@ -157,30 +160,38 @@ void pc_respawned(void)
         func_80062E50(func_80062D60(PAD(s32, 0x54), D_800CD61C, D_800CD554, 0), 1, weapon); /* as func_800942EC */
     }
     safe_state = long_invincibility();
-    safe_from = PAD(s32, 0x60);
+    safe_last = PAD(s32, 0x60);
+    safe_steps = 0;
 }
 
 void pc_invincibility(void)
 {
-    s32 step = PAD(s32, 0x60);
+    s32 step = PAD(s32, 0x60), before = safe_last;
 
+    safe_last = step;
     if (safe_state == 0)
     {
         return;
     }
-    if (step < safe_from || SAFE == 1) /* another level, or the power-up that does the same */
+    if (step < before || SAFE == 1) /* another level, or the power-up that does the same */
     {
         HIDDEN = 0;
         safe_state = 0;
+        return;
     }
-    else if (safe_state == 1)
+    if (D_800CCD0C != 0 || PAD(s16, 0x164) != 0) /* the scripts stand still */
+    {
+        return;
+    }
+    safe_steps++;
+    if (safe_state == 1)
     {
         if (SAFE == 2)
         {
             safe_state = 2;
-            safe_from = step;
+            safe_steps = 0;
         }
-        else if (step > safe_from + 300)
+        else if (safe_steps > 300)
         {
             safe_state = 0;
         }
@@ -188,10 +199,17 @@ void pc_invincibility(void)
     else if (safe_state == 2 && SAFE == 0)
     {
         safe_state = 3;
-        safe_until = step + step - safe_from;
+        safe_length = safe_steps;
+        safe_steps = 0;
         SAFE = 2;
     }
-    else if (safe_state == 3 && (step >= safe_until || D_800CCD08 != 0)) /* or falling into the void */
+    else if (safe_state == 2 && safe_steps > 300) /* nothing of the game's lasts this long: what set it is gone */
+    {
+        safe_state = 0;
+        SAFE = 0;
+        HIDDEN = 0;
+    }
+    else if (safe_state == 3 && (safe_steps >= safe_length || D_800CCD08 != 0)) /* or falling into the void */
     {
         safe_state = 0;
         SAFE = 0;
@@ -200,7 +218,7 @@ void pc_invincibility(void)
     }
     else if (safe_state == 3)
     {
-        HIDDEN = (step - safe_from) >> 1 & 1;
+        HIDDEN = safe_steps >> 1 & 1;
     }
 }
 
