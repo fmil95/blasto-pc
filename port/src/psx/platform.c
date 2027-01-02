@@ -16,6 +16,7 @@
 #include "disc.h"
 #include "psx_internal.h"
 #include "psxpc.h"
+#include "rand.h"
 
 /* ---- memory the PS1 had at fixed addresses -------------------------------- */
 
@@ -288,6 +289,16 @@ static void load_config(int argc, char **argv)
     if (p != NULL && *p != 0)
     {
         strncpy(boot_exe, p, sizeof(boot_exe) - 1);
+    }
+    if (getenv("BLASTO_INPUT") == NULL)
+    {
+        /* The game never seeds its generator. On the PS1 the loading and the
+         * menus took a different number of steps each time; here the first
+         * voice line of an episode would always be the same. */
+        LARGE_INTEGER now;
+
+        QueryPerformanceCounter(&now);
+        psx_srand((unsigned int)now.LowPart ^ (unsigned int)GetTickCount64());
     }
     disc_make_folder(base_dir);
     if (!disc_find(base_dir, disc, disc_path, sizeof(disc_path)))
