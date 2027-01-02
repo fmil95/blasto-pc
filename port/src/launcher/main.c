@@ -26,6 +26,9 @@
  *   no_fall_damage=0 | 1: falling from high up does not hurt (falling into the void still kills)
  *   no_one_shots=0 | 1: the aliens' charged shots take half of the health, not all of it
  *   weak_electric_panels=0 | 1: the electric panels of Alienville take 3.5 seconds to kill
+ *   weak_flamethrowers=0 | 1: the spaceport's flamethrowers take 3.5 seconds to kill
+ *   less_spongy_enemies=0 | 1: Bosc's Elite Guards have 25% less health, and the metal poles that
+ *     throw fireballs 33% less
  *   keep_weapon=0 | 1: the special weapon stays after dying, until the next level
  *   long_invincibility=0 | 1: nothing hurts for twice as long after dying
  *   full_load_screen=0 | 1: the loading screen stays until Blasto and the snarf have run across it
@@ -79,6 +82,8 @@ enum
     ID_WEAK_PANELS,
     ID_FULL_LOAD,
     ID_EVIL_BLASTO,
+    ID_WEAK_ENEMIES,
+    ID_WEAK_FLAMES,
     ID_UPDATE,
     ID_PLAY
 };
@@ -156,6 +161,8 @@ static const struct
     {ID_WEAK_PANELS, "weak_electric_panels", "Reduce electric panel damage", 1},
     {ID_FULL_LOAD, "full_load_screen", "Full load screen", 0},
     {ID_EVIL_BLASTO, "evil_blasto", "Play as Evil Blasto", 0},
+    {ID_WEAK_ENEMIES, "less_spongy_enemies", "Lower enemy sponginess", 1},
+    {ID_WEAK_FLAMES, "weak_flamethrowers", "Disable one-shotting flamethrowers", 1},
 };
 #define CHEATS ((int)(sizeof(cheats) / sizeof(cheats[0])))
 static HWND cheat_checks[CHEATS];
@@ -782,7 +789,7 @@ static HWND add(HWND parent, const char *cls, const char *text, DWORD style, int
 }
 
 #define WIDTH   500
-#define HEIGHT  720
+#define HEIGHT  746
 #define GROUP_W (WIDTH - 24)
 
 static void create_controls(HWND hwnd)
@@ -821,7 +828,7 @@ static void create_controls(HWND hwnd)
     vsync_check = add(hwnd, "BUTTON", "VSync", BS_AUTOCHECKBOX | WS_TABSTOP, 200, y + 2, 90, 20, ID_VSYNC);
     dither_check = add(hwnd, "BUTTON", "Dithering", BS_AUTOCHECKBOX | WS_TABSTOP, 376, y + 2, 100, 20, ID_DITHER);
 
-    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 298, 0);
+    add(hwnd, "BUTTON", "Game", BS_GROUPBOX, 12, 360, GROUP_W, 324, 0);
     add(hwnd, "STATIC", "Controls", SS_LEFT, lx, 390, 90, 20, 0);
     add(hwnd, "BUTTON", "Keyboard and Mouse", BS_PUSHBUTTON | WS_TABSTOP, cx, 385, 174, 25, ID_KEYS);
     add(hwnd, "BUTTON", "Joystick", BS_PUSHBUTTON | WS_TABSTOP, cx + 182, 385, 174, 25, ID_JOYSTICK);
@@ -843,9 +850,9 @@ static void create_controls(HWND hwnd)
                               i % 2 ? 214 : 232, 20, cheats[i].id);
     }
 
-    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 682, 200, 18, 0);
-    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 676, 90, 28, ID_UPDATE);
-    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 676, 90, 28, ID_PLAY);
+    version_text = add(hwnd, "STATIC", PORT_VERSION, SS_LEFT | SS_NOPREFIX, 14, 708, 200, 18, 0);
+    update_button = add(hwnd, "BUTTON", "Update", BS_PUSHBUTTON | WS_TABSTOP, WIDTH - 200, 702, 90, 28, ID_UPDATE);
+    play_button = add(hwnd, "BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, WIDTH - 102, 702, 90, 28, ID_PLAY);
     fill_controls();
 }
 

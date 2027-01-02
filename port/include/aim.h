@@ -19,6 +19,12 @@ void pc_invincibility(void);
 s32 pc_charged_damage(s32 damage);
 /* "Reduce electric panel damage" (weak_electric_panels=1): what touching a deadly surface takes in a step, of what it would */
 s32 pc_panel_damage(u8 *o, s32 damage);
+/* "Disable one-shotting flamethrowers" (weak_flamethrowers=1): what a shot of a weapon takes from the player, of what it
+ * would; hurts is whether it takes anything now */
+s32 pc_weak_flames(void);
+s32 pc_flame_damage(s32 weapon, s32 damage, s32 hurts);
+/* "Lower enemy sponginess" (less_spongy_enemies=1): the health an enemy starts with, of what it would */
+s32 pc_enemy_health(u8 *o, s32 health);
 /* actor.c: how far up the mouse aims, 0x1000 a turn; 0 when it does not */
 s32 pc_mouse_elevation(void);
 /* actor.c: whether that is a swimming animation with the head out of the water */

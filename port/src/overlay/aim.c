@@ -94,6 +94,8 @@ static SWITCH(keep_weapon, "keep_weapon")
 static SWITCH(long_invincibility, "long_invincibility")
 static SWITCH(no_one_shots, "no_one_shots")
 static SWITCH(weak_panels, "weak_electric_panels")
+SWITCH(pc_weak_flames, "weak_flamethrowers")
+static SWITCH(weak_enemies, "less_spongy_enemies")
 
 /* An alien's shot is worth a few hundred of the player's 6000 (8000 with the big health), and
  * a charged one, which the aliens' script makes of it, all 6000. */
@@ -135,6 +137,53 @@ s32 pc_panel_damage(u8 *o, s32 damage)
         return damage;
     }
     return (full + 104) / 105;
+}
+
+/* The flames of the flamethrowers on the spaceport's ramps (the script "HAZJET") take 6000, and kill
+ * whoever has no more than that (func_8008C1D0). With the option all of the full health takes 3.5 seconds in them: each flame that hurts takes what the
+ * time since the last one is worth, as not every step has one. */
+#define FLAME 12 /* the weapon */
+
+s32 pc_flame_damage(s32 weapon, s32 damage, s32 hurts)
+{
+    static s32 last;
+    s32 full = D_800CD430 != 0 ? 8000 : 6000;
+    s32 now = PAD(s32, 0x60), steps = now - last;
+
+    if (!pc_weak_flames() || (weapon & 0xFF) != FLAME)
+    {
+        return damage;
+    }
+    if (hurts)
+    {
+        last = now;
+    }
+    if (steps < 4 || steps > 15) /* the first one; after a hit nothing hurts for three steps */
+    {
+        steps = 4;
+    }
+    return (full * steps + 104) / 105;
+}
+
+/* The health an enemy starts with. Bosc's Elite Guards have theirs, 1600, from the table of the
+ * classes; the metal poles that come out of the ground and throw fireballs, 2000, from their script. */
+s32 pc_enemy_health(u8 *o, s32 health)
+{
+    u8 *model = OBJ(o, u8 *, 0x64);
+
+    if (model == NULL || health <= 0 || !weak_enemies())
+    {
+        return health;
+    }
+    if (strcmp((char *)model + 0x1C, "ELITE") == 0)
+    {
+        return health * 3 / 4;
+    }
+    if (strcmp((char *)model + 0x1C, "TURRET") == 0)
+    {
+        return health * 67 / 100;
+    }
+    return health;
 }
 
 /* Nothing hurts the player while the field at 0x4E0 is 2: the script "casper" sets that for some
